@@ -1,0 +1,72 @@
+"""Context-window management: fit a conversation into one llama-server slot.
+
+A slot holds ctx_per_slot tokens (--ctx-size / --parallel), prompt AND answer
+together. Budget for the prompt:
+
+    budget = ctx_per_slot - max_tokens - margin
+
+The system prompt is always kept. Then the newest messages are added while they
+fit; older ones are dropped (and the UI is told how many). A single new message
+that cannot fit even alone is a 413, because trimming history cannot fix it.
+
+Per-message counts come from the database (exact, measured when the message was
+written: /tokenize for user text, usage.completion_tokens for answers). Each
+message also costs TEMPLATE_OVERHEAD tokens for the chat-template markers
+(<|im_start|>role\\n ... <|im_end|>\\n).
+"""
+from dataclasses import dataclass
+from typing import List
+
+TEMPLATE_OVERHEAD = 5
+GENERATION_PROMPT = 4      # "<|im_start|>assistant\n" + empty think block
+DEFAULT_MARGIN = 128
+
+
+class PromptTooLarge(Exception):
+    def __init__(self, needed: int, budget: int):
+        super().__init__("message needs {} tokens, budget is {}".format(needed, budget))
+        self.needed = needed
+        self.budget = budget
+
+
+@dataclass
+class ContextPlan:
+    messages: List[dict]
+    prompt_tokens: int
+    dropped: int
+    budget: int
+
+
+def plan_context(system_prompt: str, system_tokens: int, history: List[dict], new_message: dict,
+                 new_tokens: int, max_tokens: int, ctx_per_slot: int, margin: int = DEFAULT_MARGIN) -> ContextPlan:
+    """history: oldest-first dicts with role, content, tokens. Returns what to send."""
+    budget = ctx_per_slot - max_tokens - margin
+    fixed = system_tokens + TEMPLATE_OVERHEAD + GENERATION_PROMPT
+    need_new = new_tokens + TEMPLATE_OVERHEAD
+    if fixed + need_new > budget:
+        raise PromptTooLarge(fixed + need_new, budget)
+
+    used = fixed + need_new
+    kept = []
+    for msg in reversed(history):
+        cost = int(msg.get("tokens") or 0) + TEMPLATE_OVERHEAD
+        if used + cost > budget:
+            break
+        kept.append(msg)
+        used += cost
+    kept.reverse()
+    # never start the window with an orphan assistant reply
+    while kept and kept[0]["role"] == "assistant":
+        used -= int(kept[0].get("tokens") or 0) + TEMPLATE_OVERHEAD
+        kept.pop(0)
+
+    messages = [{"role": "system", "content": system_prompt}]
+    messages += [{"role": m["role"], "content": m["content"]} for m in kept]
+    messages.append({"role": new_message["role"], "content": new_message["content"]})
+    return ContextPlan(messages=messages, prompt_tokens=used, dropped=len(history) - len(kept), budget=budget)
+
+
+def clamp_max_tokens(requested, default: int, cap: int) -> int:
+    if not requested:
+        return default
+    return max(1, min(int(requested), cap))

@@ -1,0 +1,9 @@
+I. llama-server killed mid-stream
+
+  tokens before the kill : 25
+  error event            : {'type': 'error', 'status': 502, 'reason': 'interrupted', 'retryable': True, 'detail': 'RemoteProtocolError'}
+  stream closed cleanly  : True (status=error) 0.12s after the kill
+  saved assistant message: status=error chars=135
+  /ready while down      : 503 Retry-After=10
+  restart -> ready       : 2.1s (container start + model load)
+  Regenerate after restart: status=complete

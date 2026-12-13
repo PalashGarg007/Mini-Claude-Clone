@@ -1,0 +1,41 @@
+# secrets and credentials (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+keys/
+.aws/
+.claude/settings.local.json
+
+# model weights (~1.3 GB, fetched with `make download-model`)
+*.gguf
+*.gguf.part
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / Artillery
+node_modules/
+
+# CDK
+cdk/cdk.out/
+cdk/cdk.context.json
+cdk/.venv/
+
+# scratch files from the evidence scripts (results/*.json, *.txt, *.md are kept as evidence)
+results/.*
+
+# editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

@@ -1,0 +1,37 @@
+H. context overflow: 24 turns x 40 log lines, max_tokens 64, slot = 4096 tokens
+
+Undefended: the full history sent straight to llama-server (no trimming)
+  turn  1: ok, prompt_tokens=772
+  turn  2: ok, prompt_tokens=1558
+  turn  3: ok, prompt_tokens=2344
+  turn  4: ok, prompt_tokens=3130
+  turn  5: ok, prompt_tokens=3917
+  turn  6: HTTP 400 request (4704 tokens) exceeds the available context size (4096 tokens), try increasing it
+
+Defended: the same conversation through the gateway (trimming to the slot budget)
+  turn  1: HTTP 200 status=complete prompt_tokens=802 dropped=0 budget=3952
+  turn  2: HTTP 200 status=complete prompt_tokens=1588 dropped=0 budget=3952
+  turn  3: HTTP 200 status=complete prompt_tokens=2374 dropped=0 budget=3952
+  turn  4: HTTP 200 status=complete prompt_tokens=3160 dropped=0 budget=3952
+  turn  5: HTTP 200 status=complete prompt_tokens=3947 dropped=0 budget=3952
+  turn  6: HTTP 200 status=complete prompt_tokens=3948 dropped=2 budget=3952
+  turn  7: HTTP 200 status=complete prompt_tokens=3949 dropped=4 budget=3952
+  turn  8: HTTP 200 status=complete prompt_tokens=3949 dropped=6 budget=3952
+  turn  9: HTTP 200 status=complete prompt_tokens=3949 dropped=8 budget=3952
+  turn 10: HTTP 200 status=complete prompt_tokens=3948 dropped=10 budget=3952
+  turn 11: HTTP 200 status=complete prompt_tokens=3948 dropped=12 budget=3952
+  turn 12: HTTP 200 status=complete prompt_tokens=3948 dropped=14 budget=3952
+  turn 13: HTTP 200 status=complete prompt_tokens=3952 dropped=16 budget=3952
+  turn 14: HTTP 200 status=complete prompt_tokens=3170 dropped=20 budget=3952
+  turn 15: HTTP 200 status=complete prompt_tokens=3173 dropped=22 budget=3952
+  turn 16: HTTP 200 status=complete prompt_tokens=3172 dropped=24 budget=3952
+  turn 17: HTTP 200 status=complete prompt_tokens=3168 dropped=26 budget=3952
+  turn 18: HTTP 200 status=complete prompt_tokens=3164 dropped=28 budget=3952
+  turn 19: HTTP 200 status=complete prompt_tokens=3950 dropped=28 budget=3952
+  turn 20: HTTP 200 status=complete prompt_tokens=3948 dropped=30 budget=3952
+  turn 21: HTTP 200 status=complete prompt_tokens=3949 dropped=32 budget=3952
+  turn 22: HTTP 200 status=complete prompt_tokens=3950 dropped=34 budget=3952
+  turn 23: HTTP 200 status=complete prompt_tokens=3950 dropped=36 budget=3952
+  turn 24: HTTP 200 status=complete prompt_tokens=3950 dropped=38 budget=3952
+
+Result: undefended failed at turn 6; defended completed 24/24 turns.

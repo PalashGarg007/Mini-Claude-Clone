@@ -1,0 +1,65 @@
+"""Pre-flight checks shared by the routes: per-principal token buckets and metrics recording."""
+from fastapi import HTTPException
+
+from claude_common import metrics as M
+from claude_common.admission import Rejected
+from claude_common.ratelimit import per_minute
+
+from .core import Stats
+
+
+def too_many(reason: str, retry_after: float, detail: str = "") -> HTTPException:
+    M.REJECTIONS.labels(reason).inc()
+    return HTTPException(status_code=429, detail={"error": "rate_limited", "reason": reason, "detail": detail,
+                                                 "retry_after": int(max(1, round(retry_after)))},
+                         headers={"Retry-After": str(int(max(1, round(retry_after))))})
+
+
+def rejected(exc: Rejected) -> HTTPException:
+    return too_many(exc.reason, exc.retry_after, "all model slots are busy")
+
+
+async def take_limits(st, principal: str, prompt_tokens: int, max_tokens: int, v1: bool = False) -> None:
+    """rpm (1), itpm (exact prompt tokens), otpm (pre-charge max_tokens). Raises 429."""
+    if not st.s.limits_enabled:
+        return
+    rpm, itpm, otpm = (st.s.v1_rpm, st.s.v1_itpm, st.s.v1_otpm) if v1 else (st.s.rpm, st.s.itpm, st.s.otpm)
+    taken = []
+    for kind, cost, limit in (("rpm", 1, rpm), ("itpm", prompt_tokens, itpm), ("otpm", max_tokens, otpm)):
+        rate, burst = per_minute(limit)
+        ok, retry = await st.store.take_tokens(principal, kind, min(cost, burst), rate, burst)
+        if not ok:
+            for k, c, lim in taken:                         # undo what this request already took
+                r, b = per_minute(lim)
+                await st.store.take_tokens(principal, k, -c, r, b)
+            raise too_many(kind, retry, "per-user {} limit".format(kind))
+        taken.append((kind, min(cost, burst), limit))
+
+
+async def refund_output(st, principal: str, max_tokens: int, used: int, v1: bool = False) -> None:
+    if not st.s.limits_enabled or used >= max_tokens:
+        return
+    rate, burst = per_minute(st.s.v1_otpm if v1 else st.s.otpm)
+    try:
+        await st.store.take_tokens(principal, "otpm", -(max_tokens - used), rate, burst)
+    except Exception:  # noqa: BLE001 - a lost refund only makes the limit stricter
+        pass
+
+
+def record(st, route: str, stats: Stats, outcome: str) -> None:
+    M.REQUESTS.labels(route, outcome).inc()
+    if stats.queue_ms is not None:
+        M.QUEUE_WAIT.labels(route).observe(stats.queue_ms / 1000)
+    if stats.ttft_ms is not None:
+        M.TTFT.labels(route).observe(stats.ttft_ms / 1000)
+    if stats.total_ms is not None:
+        M.TOTAL.labels(route).observe(stats.total_ms / 1000)
+    M.OUTPUT_TOKENS.labels(route).inc(stats.output_tokens)
+    M.PROMPT_TOKENS.labels(route).inc(stats.prompt_tokens)
+    M.CACHED_TOKENS.labels(route).inc(stats.cached_tokens)
+    if stats.tokens_per_second:
+        M.TOKENS_PER_SECOND.labels(route).observe(stats.tokens_per_second)
+    st.emf.emit(TTFTms=stats.ttft_ms, TotalMs=stats.total_ms, QueueWaitMs=stats.queue_ms,
+                OutputTokens=stats.output_tokens, OutputTokensPerSecond=stats.tokens_per_second or None,
+                CachedPromptTokens=stats.cached_tokens,
+                UpstreamErrors=1 if outcome == "error" else None, SafetyBlocks=1 if outcome == "blocked" else None)

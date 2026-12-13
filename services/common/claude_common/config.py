@@ -1,0 +1,109 @@
+"""All runtime settings, read once from the environment.
+
+Every value is a SPEC decision; docker-compose.yml and cdk/stack.py set them, and
+the README explains each one.
+"""
+import os
+from dataclasses import dataclass, field
+
+
+def _env(name: str, default: str) -> str:
+    return os.environ.get(name, default)
+
+
+def _int(name: str, default: int) -> int:
+    return int(_env(name, str(default)))
+
+
+def _float(name: str, default: float) -> float:
+    return float(_env(name, str(default)))
+
+
+def _bool(name: str, default: bool) -> bool:
+    return _env(name, "true" if default else "false").lower() in ("1", "true", "yes", "on")
+
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are Mini Claude, a helpful, honest and concise assistant. "
+    "Answer in Markdown. Use fenced code blocks with a language tag for code."
+)
+
+
+@dataclass
+class Settings:
+    # llama-server (only llm_client.py talks to it)
+    inference_url: str = field(default_factory=lambda: _env("INFERENCE_URL", "http://localhost:8080"))
+    slots: int = field(default_factory=lambda: _int("INFERENCE_SLOTS", 4))
+    ctx_per_slot: int = field(default_factory=lambda: _int("CTX_PER_SLOT", 4096))
+    connect_timeout_s: float = field(default_factory=lambda: _float("CONNECT_TIMEOUT_S", 2.0))
+    first_token_timeout_s: float = field(default_factory=lambda: _float("FIRST_TOKEN_TIMEOUT_S", 120.0))
+    inter_token_timeout_s: float = field(default_factory=lambda: _float("INTER_TOKEN_TIMEOUT_S", 60.0))
+    enable_thinking: bool = field(default_factory=lambda: _bool("ENABLE_THINKING", False))
+    temperature: float = field(default_factory=lambda: _float("TEMPERATURE", 0.7))
+    system_prompt: str = field(default_factory=lambda: _env("SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT))
+
+    # admission control
+    max_queue: int = field(default_factory=lambda: _int("MAX_QUEUE", 8))
+    queue_timeout_s: float = field(default_factory=lambda: _float("QUEUE_TIMEOUT_S", 20.0))
+    v1_queue_timeout_s: float = field(default_factory=lambda: _float("V1_QUEUE_TIMEOUT_S", 10.0))
+    long_prompt_tokens: int = field(default_factory=lambda: _int("LONG_PROMPT_TOKENS", 1500))
+    long_prompt_lanes: int = field(default_factory=lambda: _int("LONG_PROMPT_LANES", 1))
+    default_max_tokens: int = field(default_factory=lambda: _int("DEFAULT_MAX_TOKENS", 512))
+    max_tokens_cap: int = field(default_factory=lambda: _int("MAX_TOKENS_CAP", 1024))
+    ping_interval_s: float = field(default_factory=lambda: _float("PING_INTERVAL_S", 15.0))
+    json_heartbeat_s: float = field(default_factory=lambda: _float("JSON_HEARTBEAT_S", 5.0))
+
+    # per-principal limits (token buckets, DynamoDB)
+    limits_enabled: bool = field(default_factory=lambda: _bool("LIMITS_ENABLED", True))
+    rpm: float = field(default_factory=lambda: _float("LIMIT_RPM", 20))
+    otpm: float = field(default_factory=lambda: _float("LIMIT_OTPM", 8000))
+    itpm: float = field(default_factory=lambda: _float("LIMIT_ITPM", 40000))
+    # /v1/chat principals (API keys: load tests): admission control, not per-key limits,
+    # should be what a collapse test measures, so these default higher
+    v1_rpm: float = field(default_factory=lambda: _float("LIMIT_V1_RPM", 600))
+    v1_otpm: float = field(default_factory=lambda: _float("LIMIT_V1_OTPM", 200000))
+    v1_itpm: float = field(default_factory=lambda: _float("LIMIT_V1_ITPM", 1000000))
+    lease_ttl_s: int = field(default_factory=lambda: _int("LEASE_TTL_S", 60))
+    lease_renew_s: float = field(default_factory=lambda: _float("LEASE_RENEW_S", 20))
+    max_concurrent_per_user: int = field(default_factory=lambda: _int("MAX_CONCURRENT_PER_USER", 1))
+
+    # auth
+    auth_mode: str = field(default_factory=lambda: _env("AUTH_MODE", "local"))   # local | cognito
+    local_key_bits: int = field(default_factory=lambda: _int("LOCAL_KEY_BITS", 2048))
+    cognito_region: str = field(default_factory=lambda: _env("COGNITO_REGION", "us-east-1"))
+    cognito_pool_id: str = field(default_factory=lambda: _env("COGNITO_USER_POOL_ID", ""))
+    cognito_client_id: str = field(default_factory=lambda: _env("COGNITO_CLIENT_ID", ""))
+    api_keys: str = field(default_factory=lambda: _env("API_KEYS", ""))          # "key:principal,key2:p2" or JSON
+    internal_token: str = field(default_factory=lambda: _env("INTERNAL_TOKEN", "dev-internal-token"))
+    origin_verify: str = field(default_factory=lambda: _env("ORIGIN_VERIFY_SECRET", ""))
+
+    # storage, events, search
+    aws_region: str = field(default_factory=lambda: _env("AWS_REGION", _env("AWS_DEFAULT_REGION", "us-east-1")))
+    dynamodb_endpoint: str = field(default_factory=lambda: _env("DYNAMODB_ENDPOINT", ""))
+    table_name: str = field(default_factory=lambda: _env("TABLE_NAME", "claude-clone"))
+    sqs_endpoint: str = field(default_factory=lambda: _env("SQS_ENDPOINT", ""))
+    queue_url: str = field(default_factory=lambda: _env("QUEUE_URL", ""))
+    queue_name: str = field(default_factory=lambda: _env("QUEUE_NAME", "claude-clone-events"))
+    title_queue_url: str = field(default_factory=lambda: _env("TITLE_QUEUE_URL", ""))
+    title_queue_name: str = field(default_factory=lambda: _env("TITLE_QUEUE_NAME", "claude-clone-titles"))
+    search_url: str = field(default_factory=lambda: _env("SEARCH_URL", ""))      # empty = search off
+    search_sigv4: bool = field(default_factory=lambda: _bool("SEARCH_SIGV4", False))
+
+    # safety (Strategy; course Break D)
+    safety_mode: str = field(default_factory=lambda: _env("SAFETY_MODE", "off"))  # off | input | input_output | normalized
+    demo_secret_in_prompt: bool = field(default_factory=lambda: _bool("DEMO_SECRET_IN_PROMPT", False))
+    safety_secret: str = field(default_factory=lambda: _env("SAFETY_SECRET", "BLUEFALCON42"))
+
+    # observability
+    emit_emf: bool = field(default_factory=lambda: _bool("EMIT_EMF", False))
+    metric_namespace: str = field(default_factory=lambda: _env("METRIC_NAMESPACE", "INFO7375/ClaudeClone"))
+    metrics_poll_s: float = field(default_factory=lambda: _float("METRICS_POLL_S", 2.0))
+    expose_debug: bool = field(default_factory=lambda: _bool("EXPOSE_DEBUG", True))
+
+    # worker
+    gateway_url: str = field(default_factory=lambda: _env("GATEWAY_URL", "http://localhost:8000"))
+    title_max_tokens: int = field(default_factory=lambda: _int("TITLE_MAX_TOKENS", 16))
+
+
+def running_in_ecs() -> bool:
+    return bool(os.environ.get("ECS_CONTAINER_METADATA_URI_V4") or os.environ.get("ECS_CONTAINER_METADATA_URI"))

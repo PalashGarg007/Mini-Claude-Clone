@@ -1,0 +1,6 @@
+K. cold-cache stampede: 8 chats with ~1,500-token histories, follow-ups warm vs right after a restart
+
+  building histories ...
+  warm cache             served=8 | TTFT p50=11.5s max=21.1s = queue p50 10.2s + prefill p50 4.4s | prompt cache hit 74% | http429=0 errors={}
+  restarted llama-server: ready in 1.6s
+  cold cache (restart)   served=3 | TTFT p50=17.5s max=28.7s = queue p50 8.9s + prefill p50 8.6s | prompt cache hit 0% | http429=0 errors={'queue_timeout': 5}

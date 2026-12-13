@@ -1,0 +1,7 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: gateway          # mcc_* : TTFT, latency, tok/s, admission queue, 429s
+    static_configs: [{targets: ["gateway:8000"]}]
+  - job_name: llama            # llamacpp:* : slots busy, deferred, prompt/decode throughput
+    static_configs: [{targets: ["llama:8080"]}]

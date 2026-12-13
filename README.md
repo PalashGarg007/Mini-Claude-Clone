@@ -1,0 +1,218 @@
+# Mini Claude Clone: Journal
+
+**What it is:** a Claude-style chat app running on a small open model. **Qwen3.5-2B** (Q4_K_M GGUF, 1.3 GB) is served by **llama.cpp's llama-server** on CPU only. Around the model sits a real system: login, chat history, streaming, Stop, rate limits, overload control, async titles, search, metrics, and load and failure tests.
+
+**Status:** local Docker is built and tested. AWS (CDK, Fargate ARM64) is designed but not deployed yet.
+
+**Long version:** every design decision, llama flag and measured table is in [docs/DESIGN.md](docs/DESIGN.md). Raw numbers are in [results/](results/).
+
+---
+
+## 1. The system
+
+```
+ browser ──► web (nginx :8080)  static UI + proxy, SSE unbuffered
+                 │
+                 ▼
+            gateway (FastAPI, async)  ◄── /v1/chat + x-api-key
+            ├─ auth        JWT (local issuer / Cognito) + API keys
+            ├─ limits      token buckets rpm / itpm / otpm + per-user lease
+            ├─ context     exact /tokenize counts, trim to 4,096-token slot
+            ├─ ADMISSION   semaphore = 4 slots, priorities, bounded queue,
+            │              long-prompt lane, 429 + Retry-After
+            └─ llm_client  ← the only code that talks to llama-server
+                 │                 │                   │
+                 ▼                 ▼                   ▼
+          llama-server       DynamoDB (1 table)   SQS + DLQs ──► worker
+          4 slots × 4096     chats, messages,                     ├─ titles (via gateway, low priority)
+          CPU, Q4_K_M        limits, leases                       ├─ index → OpenSearch
+                                                                  └─ delete
+          Prometheus + Grafana scrape gateway and llama (local)
+```
+
+**One chat message, step by step:**
+1. **Check the user:** verify the JWT, confirm the user owns the chat, and record an idempotency key so a retry never generates twice.
+2. **Fit the context:** count tokens exactly, then drop the oldest turns until the prompt fits one slot. A single oversized message returns 413.
+3. **Apply limits:** take the user's lease (one answer at a time), then charge the token buckets.
+4. **Stream the answer:** wait for a free slot (pings keep proxies alive), then stream tokens over SSE.
+5. **Finish safely:** whether the answer completes, is stopped or crashes, save it with its status, refund unused tokens, and publish events. This step runs under a cancellation shield.
+
+**Core idea:** llama-server's 4 slots are a connection pool. The gateway owns the queue in front of them, so overload becomes a fast **429 with an exact Retry-After** instead of a hidden queue that ends in 504s.
+
+---
+
+## 2. Design patterns used
+
+| Pattern | Where | Why |
+|---|---|---|
+| **Thin client / adapter** | `claude_common/llm_client.py` | the only module that knows llama-server's API; typed errors (503/504/502/413) |
+| **Bulkhead + load shedding** | `admission.py` | semaphore = slots, bounded queue, 429 + Retry-After from Little's Law |
+| **Priority queue** | `admission.py` | users before background jobs (titles) |
+| **Separate lane for heavy work** | `admission.py` | only one long-prompt prefill at a time (head-of-line blocking) |
+| **Token bucket** | `ratelimit.py`, `store.py` | rpm / input / output tokens per user, in DynamoDB with optimistic versioning |
+| **Lease with expiry** | `store.py` | one answer per user; a crashed task frees its lease on its own |
+| **Idempotency key** | `store.py`, `routes_chat.py` | conditional put; in-flight expiry; a retry replays the answer |
+| **Single-table design** | DynamoDB | sidebar = 1 query (GSI), chat = 1 query, ownership = 1 get |
+| **Queue + DLQ, capacity-first consumer** | `worker.py` | checks for a free slot before receiving, so busy periods don't push good jobs to the DLQ |
+| **Strategy + factory** | `safety.py` | swappable safety filters (noop / keyword / normalized) |
+| **Hold-back buffer** | `safety.py` | streaming text is released only when it can't be the start of a secret |
+| **Heartbeat / keep-alive** | `core.py`, `routes_v1.py` | SSE `: ping`; whitespace before JSON so proxies don't time out |
+| **Cancellation shield** | `core.py`, `routes_*.py` | cleanup (close upstream, save partial answer) always finishes |
+| **Async facade over sync I/O** | `store.py` | every boto3 call runs in a thread, so streams never stall |
+| **Health vs readiness probes** | `main.py` | `/ready` returns 503 + Retry-After while the model loads |
+| **Retry with jitter** | `web/app.js` | the client honors Retry-After, so users don't come back in lockstep |
+| **Feature flags** | compose profiles | `search`, `monitoring` and `alb` are opt-in |
+
+---
+
+## 3. Features covered
+
+- [x] Chat UI: sidebar, streaming Markdown and code, Stop, rename, delete, regenerate, history kept on reload
+- [x] Auth: JWT (RS256 strict verifier ported from W10), local dev login, Cognito-ready; API key on `/v1/chat`
+- [x] Course contract `/v1/chat` unchanged (works with the course Artillery files and scripts)
+- [x] Admission control: 4 slots, bounded queue, priorities, long-prompt lane, 429 + Retry-After
+- [x] Per-user limits: requests/min, input tokens/min, output tokens/min, one answer at a time
+- [x] Context management: exact token counts, trimming, UI notice, 413, retry-once on overflow
+- [x] Persistence: DynamoDB single table, idempotent sends, monotonic ULID ordering
+- [x] Async worker: auto titles, search indexing, chat deletion; SQS with DLQs
+- [x] Search: OpenSearch, always filtered to the signed-in user
+- [x] Safety: no secret in the prompt by default; normalized filter with streaming hold-back
+- [x] Observability: Prometheus + Grafana dashboard (TTFT, tok/s, slots, queue, 429s); CloudWatch EMF for AWS
+- [x] Tests: 68 pytest tests, Artillery load tests, 8 Break scenarios with before/after evidence
+- [ ] AWS deployment (CDK): designed, waiting for sign-off
+
+---
+
+## 4. Journal
+
+**Step 1: baseline.** Ran the unmodified W12 gateway against the same llama-server. Under the course collapse test it queued without limit: **p99 60 s**, and one request failed. That number set the goal.
+
+**Step 2: tuning llama-server.**
+- **Slot size:** 4 slots × 4,096 tokens, raised from 2,048.
+- **Memory:** q8_0 KV cache, and `--cache-ram` capped at 1 GiB (the default 8 GiB can OOM the container).
+- **Speed:** prompt cache reuse, so each chat turn skips re-reading the history.
+- **Long prompts:** `--batch-size 256`, so one long prompt can't stall every other slot.
+
+**Step 3: the gateway.**
+- Admission control came first, because every other feature depends on it.
+- **Bug: Stop didn't free the slot.** Two causes:
+  - Starlette's HTTP middleware hides client disconnects.
+  - anyio cancelled the cleanup code itself.
+
+  Fixed with plain ASGI middleware and shielded cleanup. Tests now guard both.
+
+**Step 4: data and async work.**
+- DynamoDB single table; worker on SQS.
+- Titles go through the gateway at low priority, so there is only one path to the model.
+- **Bug: flaky order.** Messages created in the same millisecond sorted at random. Fixed with monotonic ULIDs.
+
+**Step 5: UI, search, dashboards.** Plain HTML/JS with no build step. OpenSearch and Grafana run behind compose profiles.
+
+**Step 6: load and Break tests.**
+- **Bug in the measurement:** Artillery's `response_time` is time to first byte, which reads ~50 ms for a 5 s answer here, because the gateway sends heartbeats. Latency now comes from `session_length`.
+- **Bug in the proxy:** nginx cached the gateway's old IP after a restart. Fixed with a Docker DNS resolver.
+
+---
+
+## 5. Test results
+
+Measured on an Apple M4 laptop, Docker (arm64), **CPU only, 4 threads**. These numbers are higher than Fargate's: the course notebook measured 19–33 aggregate tok/s there.
+
+**Unit and integration tests:** `make test` passes **68/68** in about 40 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
+
+**Capacity:**
+
+| Metric | 1 request | 4 at once |
+|---|---|---|
+| tok/s per request | 46.6 | ~28 |
+| aggregate tok/s | 46.6 | **111** |
+| TTFT | 115 ms | 493 ms |
+
+Max sustainable rate = 4 slots ÷ 7.2 s ≈ **0.56 req/s**.
+
+**Streaming TTFT ramp** (N users × 3 requests):
+
+| Users | TTFT p50 | Aggregate tok/s | 429s | 5xx |
+|---|---|---|---|---|
+| 1 | 57 ms | 41 | 0 | 0 |
+| 4 | 153 ms | 102 | 0 | 0 |
+| 8 | 4.5 s | 107 | 0 | 0 |
+| 16 | 8.5 s | 113 | 12 of 48 | **0** |
+
+Up to 4 users, TTFT stays under 0.6 s. Beyond that, the wait is visible queueing. At 16 users the queue sheds 25% with 429s, and no request ever fails with a 5xx.
+
+**Course Artillery files:**
+- **Containment:** 12/12 OK, p99 4.9 s.
+- **Collapse:** 30/30 OK, p99 8.9 s.
+
+**Break → Defend** ("base" is the W12 gateway; "clone" is this repo):
+
+| | Scenario | Base | Clone | Defense |
+|---|---|---|---|---|
+| **A** | Slot exhaustion (1 slot, 0.5 req/s) | p99 **60.5 s**, 1 × 5xx | p99 **14 s**, 14 × 429, 0 × 5xx | bounded queue + Retry-After |
+| **B** | Long prompts block short ones | short p99 **85 s** | short p99 **31.9 s** | long-prompt lane + batch 256 |
+| **C** | Proxy idle timeout, non-streaming | **504** ×2, abandoned work slows the next answer 2× | **4/4 × 200** | whitespace heartbeats; disconnect cancels the upstream |
+| **D** | Leak a secret from the system prompt | **3 leaks** | **0 leaks** | no secret in the prompt + normalized filter |
+| **H** | Context overflow (24 long turns) | 400 at turn 6 | **24/24** complete | exact counts + trimming |
+| **I** | llama-server killed mid-stream | — | error after **0.12 s**, partial saved, ready **2.1 s** after restart | shielded save, `/ready` 503, restart policy |
+| **J** | Memory, 3 GB limit | risky config: **OOMKilled** | healthy, peak 2.76 GB | mmap, q8_0 KV, cache-ram cap |
+| **K** | Cold-cache stampede after a restart | — | 0% cache hit, 3 served, 5 shed with retryable errors | bounded queue + client jitter |
+
+The `—` cells are scenarios that only the clone was tested on.
+
+---
+
+## 6. How to replicate
+
+**Needs:**
+- Docker Desktop with ≥ 6 GB memory and 4 CPUs
+- Python 3.12
+- Node 18+ with Artillery 2 (only for the load tests)
+
+Apple Silicon and x86 both work. On x86, set `LLAMA_PLATFORM=linux/amd64 PY_PLATFORM=linux/amd64`.
+
+**Start it:**
+
+```bash
+make env              # .env with a random local API key
+make download-model   # ~1.3 GB GGUF (skips if present)
+make up               # starts the stack and waits until the model is loaded
+open http://localhost:8080   # sign in with any name
+```
+
+**Optional extras:** `make up-all` adds OpenSearch, Grafana (http://localhost:3000) and Prometheus (http://localhost:9090).
+
+**Test it:**
+
+```bash
+make venv && make test                      # 68 tests, no Docker needed
+make capacity                               # tok/s, max rate, Artillery settings for the TAs
+make loadtest                               # course containment + collapse, TTFT ramp
+make break-A                                # also break-B, -C, -D, -H, -I, -J, -K
+bash scripts/run_evidence.sh                # reruns everything into results/
+```
+
+**Quick API check:**
+
+```bash
+curl -s localhost:8000/v1/chat -H "x-api-key: $(make -s apikey)" -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Explain a load balancer in one sentence."}],"max_tokens":60}'
+```
+
+**Stop:** `make down`. Data lives in memory, so it is cleared.
+
+**For the TAs:** run `make capacity GATEWAY=http://<ALB DNS>` on the deployed stack. Then run the course files in `load-test/` with `LLM_API_KEY=<key>`. Read latency from `vusers.session_length`; 429s under collapse are intended.
+
+---
+
+## 7. Next: AWS (planned)
+
+- **Compute:** ECS Fargate ARM64 (Graviton) for inference, gateway and worker.
+- **Model:** S3, pulled at start by the W12 init container.
+- **Data:** DynamoDB and SQS. OpenSearch is optional.
+- **Front end and auth:** Cognito; S3 + CloudFront for the UI.
+- **Secrets:** Secrets Manager.
+- **Cost:** about **$0.30–0.34/h (~$7–8/day)**, mostly the 4 vCPU inference task, NAT and ALB.
+- **Teardown:** `make aws-destroy`.
+
+Details and the hosting comparison are in [docs/DESIGN.md](docs/DESIGN.md#aws-phase-3-after-local-sign-off).

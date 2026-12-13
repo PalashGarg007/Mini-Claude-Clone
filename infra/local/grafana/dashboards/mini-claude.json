@@ -1,0 +1,224 @@
+{
+ "uid": "mini-claude",
+ "title": "Mini Claude: LLM serving",
+ "schemaVersion": 39,
+ "refresh": "5s",
+ "time": {
+  "from": "now-30m",
+  "to": "now"
+ },
+ "panels": [
+  {
+   "type": "timeseries",
+   "title": "Slots: busy vs queued (primary instrument)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 0,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "expr": "llamacpp:requests_processing",
+     "legendFormat": "llama slots busy",
+     "refId": "A"
+    },
+    {
+     "expr": "llamacpp:requests_deferred",
+     "legendFormat": "queued inside llama (should stay 0)",
+     "refId": "B"
+    },
+    {
+     "expr": "mcc_admission_queued{priority=\"user\"}",
+     "legendFormat": "queued in gateway admission",
+     "refId": "C"
+    },
+    {
+     "expr": "mcc_admission_slots_in_use",
+     "legendFormat": "admission permits in use",
+     "refId": "D"
+    }
+   ]
+  },
+  {
+   "type": "timeseries",
+   "title": "Time to first token",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 0,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "expr": "histogram_quantile(0.5, sum by (le) (rate(mcc_ttft_seconds_bucket[5m])))",
+     "legendFormat": "p50",
+     "refId": "A"
+    },
+    {
+     "expr": "histogram_quantile(0.99, sum by (le) (rate(mcc_ttft_seconds_bucket[5m])))",
+     "legendFormat": "p99",
+     "refId": "B"
+    },
+    {
+     "expr": "histogram_quantile(0.99, sum by (le) (rate(mcc_queue_wait_seconds_bucket[5m])))",
+     "legendFormat": "queue wait p99",
+     "refId": "C"
+    }
+   ]
+  },
+  {
+   "type": "timeseries",
+   "title": "Request latency",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 8,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "expr": "histogram_quantile(0.5, sum by (le) (rate(mcc_request_seconds_bucket[5m])))",
+     "legendFormat": "p50",
+     "refId": "A"
+    },
+    {
+     "expr": "histogram_quantile(0.99, sum by (le) (rate(mcc_request_seconds_bucket[5m])))",
+     "legendFormat": "p99",
+     "refId": "B"
+    }
+   ]
+  },
+  {
+   "type": "timeseries",
+   "title": "Throughput (tokens/s)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 8,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "expr": "sum(rate(mcc_output_tokens_total[1m]))",
+     "legendFormat": "aggregate output tok/s",
+     "refId": "A"
+    },
+    {
+     "expr": "histogram_quantile(0.5, sum by (le) (rate(mcc_tokens_per_second_bucket[5m])))",
+     "legendFormat": "per-request tok/s p50",
+     "refId": "B"
+    },
+    {
+     "expr": "llamacpp:predicted_tokens_seconds",
+     "legendFormat": "llama decode tok/s",
+     "refId": "C"
+    }
+   ]
+  },
+  {
+   "type": "timeseries",
+   "title": "Outcomes and rejections (per s)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 16,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "reqps"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "expr": "sum by (route, outcome) (rate(mcc_requests_total[1m]))",
+     "legendFormat": "{{route}} {{outcome}}",
+     "refId": "A"
+    },
+    {
+     "expr": "sum by (reason) (rate(mcc_rejections_total[1m]))",
+     "legendFormat": "429 {{reason}}",
+     "refId": "B"
+    }
+   ]
+  },
+  {
+   "type": "timeseries",
+   "title": "Prompt cache hit ratio + context trimming",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 16,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "expr": "sum(rate(mcc_cached_prompt_tokens_total[5m])) / clamp_min(sum(rate(mcc_prompt_tokens_total[5m])), 1)",
+     "legendFormat": "cached / prompt tokens",
+     "refId": "A"
+    },
+    {
+     "expr": "rate(mcc_context_dropped_messages_total[5m])",
+     "legendFormat": "messages trimmed /s",
+     "refId": "B"
+    }
+   ]
+  }
+ ]
+}

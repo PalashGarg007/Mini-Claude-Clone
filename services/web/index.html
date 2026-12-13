@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mini Claude</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="vendor/hljs-light.css" media="(prefers-color-scheme: light)">
+  <link rel="stylesheet" href="vendor/hljs-dark.css" media="(prefers-color-scheme: dark)">
+  <script src="vendor/marked.min.js" defer></script>
+  <script src="vendor/purify.min.js" defer></script>
+  <script src="vendor/highlight.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div id="app" class="app">
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand"><span class="brand-mark" aria-hidden="true">✳</span> Mini Claude</div>
+        <button id="new-chat" class="btn btn-primary" type="button">+ New chat</button>
+        <input id="search" class="search" type="search" placeholder="Search chats" aria-label="Search chats" hidden>
+      </div>
+      <nav id="chat-list" class="chat-list" aria-label="Chats"></nav>
+      <div class="sidebar-bottom">
+        <div id="model-status" class="model-status" title="llama-server status">
+          <span class="dot"></span><span class="label">checking model…</span>
+        </div>
+        <div class="user-row">
+          <span id="user-name" class="user-name"></span>
+          <button id="logout" class="btn btn-ghost btn-small" type="button">Sign out</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button id="toggle-sidebar" class="btn btn-ghost btn-icon" type="button" aria-label="Toggle sidebar">☰</button>
+        <h1 id="chat-title" class="chat-title">New chat</h1>
+      </header>
+
+      <section id="messages" class="messages" aria-live="polite">
+        <div id="empty" class="empty">
+          <div class="empty-mark" aria-hidden="true">✳</div>
+          <h2>How can I help you today?</h2>
+          <p class="muted">Qwen3.5-2B on llama.cpp, running on CPU. Answers stream token by token.</p>
+          <div class="suggestions">
+            <button class="chip" type="button">Explain Little's Law with an example</button>
+            <button class="chip" type="button">Write a Python function that retries with exponential backoff</button>
+            <button class="chip" type="button">What is head-of-line blocking?</button>
+          </div>
+        </div>
+      </section>
+
+      <div id="banner" class="banner" role="status" hidden></div>
+
+      <form id="composer" class="composer" autocomplete="off">
+        <div class="composer-box">
+          <textarea id="input" rows="1" placeholder="Message Mini Claude…" aria-label="Message"></textarea>
+          <div class="composer-actions">
+            <span id="token-hint" class="muted small"></span>
+            <button id="send" class="btn btn-primary btn-round" type="submit" aria-label="Send">↑</button>
+            <button id="stop" class="btn btn-stop btn-round" type="button" aria-label="Stop generating" hidden>■</button>
+          </div>
+        </div>
+        <p class="muted small center">A 2B model makes mistakes. Check anything important.</p>
+      </form>
+    </main>
+  </div>
+
+  <dialog id="login" class="login">
+    <form id="login-form" method="dialog">
+      <h2><span class="brand-mark" aria-hidden="true">✳</span> Sign in to Mini Claude</h2>
+      <p id="login-mode" class="muted small"></p>
+      <label id="email-row">Email <input id="login-user" type="text" required autocomplete="username"></label>
+      <label id="password-row" hidden>Password <input id="login-pass" type="password" autocomplete="current-password"></label>
+      <label id="code-row" hidden>Confirmation code <input id="login-code" type="text" inputmode="numeric"></label>
+      <p id="login-error" class="error small" hidden></p>
+      <div class="login-actions">
+        <button id="login-submit" class="btn btn-primary" type="submit" value="signin">Sign in</button>
+        <button id="signup" class="btn btn-ghost" type="button" hidden>Create account</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

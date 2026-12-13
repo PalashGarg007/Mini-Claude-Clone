@@ -1,0 +1,27 @@
+# Streaming TTFT at one concurrency level: N closed-loop users, each sending 3 streaming
+# /v1/chat requests back to back. scripts/ttft_ramp.sh runs it for N = 1, 2, 4, 8, 16
+# (via --overrides) and writes one JSON per level.
+# Custom metrics (processor.js): ttft_ms, total_ms, tokens_per_second, output_tokens,
+# stream.codes.<status>, stream_errors.
+#
+# Run one level: LLM_API_KEY=<key> TARGET=http://localhost:8000 artillery run load-test/chat-ttft.yml
+config:
+  target: "http://localhost:8000"
+  processor: "./processor.js"
+  http:
+    timeout: 180
+  phases:
+    - {name: "users", duration: 1, arrivalCount: 1}
+  payload:
+    path: "prompts.csv"
+    fields: ["prompt"]
+    order: sequence
+    skipHeader: true
+  variables:
+    maxTokens: 120
+scenarios:
+  - name: "streaming chat"
+    flow:
+      - loop:
+          - function: "streamChat"
+        count: 3

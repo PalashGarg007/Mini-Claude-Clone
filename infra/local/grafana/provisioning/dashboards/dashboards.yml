@@ -1,0 +1,6 @@
+apiVersion: 1
+providers:
+  - name: mini-claude
+    folder: Mini Claude
+    type: file
+    options: {path: /var/lib/grafana/dashboards}
