@@ -5,9 +5,16 @@ Three credentials, three routes:
                       local dev issuer (AUTH_MODE=local). The same strict verifier
                       checks both. user id = the token's `sub`, never a body field,
                       which closes the spoofable-user_id hole from the course notebook.
-  /v1/chat            x-api-key header (course load tests, measure_throughput.py).
-                      Keys come from Secrets Manager on AWS; each maps to a principal
-                      that owns the rate-limit buckets. The body user_id is only a label.
+  /v1/chat            V1_AUTH picks the accepted credentials (course load tests):
+                      key   x-api-key header; keys from Secrets Manager on AWS, each
+                            mapped to a principal that owns the rate-limit buckets
+                      oauth Bearer access token from the OAuth2 client-credentials grant
+                            (machine-to-machine): locally the gateway's POST /oauth2/token,
+                            on AWS the Cognito domain's /oauth2/token. Same verifier,
+                            plus an allowed client_id and the required scope
+                      open  no credential (the course's keyless files), optionally limited
+                            to V1_OPEN_CIDRS; one shared "open" principal
+                      The body user_id is only ever a label.
   /internal/*         x-internal-token shared with the worker.
 
 verify_strict is ported from W10 scripts/standin/tokens.py: the algorithm is fixed by
@@ -17,6 +24,7 @@ first, then exp/nbf/iss/client_id/token_use.
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import secrets
 import time
@@ -165,6 +173,15 @@ class LocalIssuer:
         sub = "local-" + hashlib.sha256(username.strip().lower().encode()).hexdigest()[:20]
         payload = {"sub": sub, "username": username.strip(), "iss": LOCAL_ISSUER, "client_id": LOCAL_CLIENT_ID,
                    "token_use": "access", "iat": now, "exp": now + ttl_s}
+        return self._sign(payload)
+
+    def issue_client(self, client_id: str, scope: str, ttl_s: int = 3600) -> str:
+        """OAuth2 client-credentials token: sub = client_id, like Cognito's M2M tokens."""
+        now = int(time.time())
+        return self._sign({"sub": client_id, "client_id": client_id, "iss": LOCAL_ISSUER, "token_use": "access",
+                           "scope": scope, "iat": now, "exp": now + ttl_s})
+
+    def _sign(self, payload: dict) -> str:
         compact = lambda o: json.dumps(o, separators=(",", ":")).encode()
         signing_input = b64u(compact({"alg": "RS256", "typ": "JWT", "kid": self.kid})) + "." + b64u(compact(payload))
         return signing_input + "." + b64u(rsa_sign(signing_input.encode(), self.n, self.d))
@@ -210,6 +227,22 @@ class Authenticator:
             await self._refresh_jwks()      # key rotation: unknown kid -> refetch (rate-limited)
         return verify_strict(token, self._jwks, self.issuer, self.client_id, time.time())
 
+    async def verify_machine(self, token: str, allowed_client_ids, scope: str) -> dict:
+        """A client-credentials access token: same strict checks, but the client must be one
+        of the machine clients (never the UI's client) and carry the required scope."""
+        if not token:
+            raise AuthError("missing token")
+        header, payload = decode_unverified(token)
+        client_id = payload.get("client_id")
+        if not client_id or client_id not in allowed_client_ids or client_id == self.client_id:
+            raise AuthError("client not allowed")
+        if self.mode == "cognito" and not any(k.get("kid") == header.get("kid") for k in self._jwks.get("keys", [])):
+            await self._refresh_jwks()
+        claims = verify_strict(token, self._jwks, self.issuer, client_id, time.time())
+        if scope and scope not in str(claims.get("scope", "")).split():
+            raise AuthError("missing scope " + scope)
+        return claims
+
 
 def parse_api_keys(raw: str) -> Dict[str, str]:
     """API_KEYS as JSON {"key": "principal"} (Secrets Manager) or "key:principal,key2:p2"."""
@@ -234,3 +267,22 @@ def principal_for_key(keys: Dict[str, str], presented: Optional[str]) -> Optiona
         if hmac.compare_digest(key.encode(), presented.encode()):
             found = principal
     return found
+
+
+def check_client_secret(clients: Dict[str, str], client_id: str, secret: str) -> bool:
+    """Constant-time check of an OAuth client's secret (local token endpoint)."""
+    expected = clients.get(client_id or "")
+    ok = hmac.compare_digest((expected or "x").encode(), (secret or "").encode())
+    return bool(expected) and ok
+
+
+def ip_allowed(ip: str, cidrs: str) -> bool:
+    """V1_OPEN_CIDRS: "" allows everyone; otherwise the caller's IP must be in one of them."""
+    nets = [c.strip() for c in (cidrs or "").split(",") if c.strip()]
+    if not nets:
+        return True
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in ipaddress.ip_network(n, strict=False) for n in nets)

@@ -45,6 +45,7 @@ services:
     ports:
       - "127.0.0.1:8090:8080"
     mem_limit: ${LLAMA_MEM_LIMIT:-4g}
+    cpus: ${LLAMA_CPUS:-0}                         # 0 = no cap; AWS simulation sets ~1.5 (README: replicate)
     restart: unless-stopped
     healthcheck:                                   # 503 while the model loads, 200 once ready
       test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
@@ -115,6 +116,17 @@ services:
       LIMITS_ENABLED: ${LIMITS_ENABLED:-true}
       SEARCH_URL: ${SEARCH_URL:-}
       EXPOSE_DEBUG: "true"
+      DEBUG_OPEN: ${DEBUG_OPEN:-true}
+      ENABLE_THINKING: ${ENABLE_THINKING:-false}  # course Scenario F
+      # /v1/chat credentials: key,oauth (default) | open (keyless course files) | any mix
+      V1_AUTH: ${V1_AUTH:-key,oauth}
+      V1_OPEN_CIDRS: ${V1_OPEN_CIDRS:-}
+      OAUTH_CLIENTS: ${OAUTH_CLIENTS:-}
+      # AWS simulation ("poison pill"): injected slowness and faults, all off by default
+      SIM_FIRST_TOKEN_DELAY_MS: ${SIM_FIRST_TOKEN_DELAY_MS:-0}
+      SIM_TOKEN_DELAY_MS: ${SIM_TOKEN_DELAY_MS:-0}
+      SIM_INTERRUPT_RATE: ${SIM_INTERRUPT_RATE:-0}
+      SIM_UNAVAILABLE_RATE: ${SIM_UNAVAILABLE_RATE:-0}
     ports:
       - "8000:8000"
     depends_on:

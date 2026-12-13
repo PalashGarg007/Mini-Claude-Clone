@@ -107,7 +107,9 @@ open http://localhost:8080
 
 | Route | Auth | Purpose |
 |---|---|---|
-| `POST /v1/chat` | `x-api-key` | **Course contract**: same body/response/SSE events as the W12 base (TA load tests) |
+| `POST /v1/chat` | `V1_AUTH`: `x-api-key`, OAuth bearer, or none (`open`) | **Course contract**: same body/response/SSE events as the W12 base (TA load tests) |
+| `POST /oauth2/token` | HTTP Basic client id + secret | OAuth2 client-credentials grant for `/v1/chat` (local issuer; Cognito's token URL on AWS) |
+| `GET /debug/slots`, `/debug/metrics`, `/debug/config` | none (`DEBUG_OPEN`) | the course notebook's checks; slots reduced to id / n_ctx / is_processing |
 | `GET/POST /api/chats`, `GET/PATCH/DELETE /api/chats/{id}` | Bearer JWT | sidebar, history, rename, delete |
 | `POST /api/chats/{id}/messages` | Bearer JWT | send or regenerate; SSE `meta`/`delta`/`error`/`done` |
 | `POST /api/chats/{id}/stop` | Bearer JWT | Stop backstop |
@@ -163,7 +165,8 @@ curl -s localhost:8000/v1/chat -H "x-api-key: $(make -s apikey)" -H 'Content-Typ
 
 ### Streaming, Stop, and proxies
 - **SSE end to end**, with `: ping` every 15 s, including **during queueing and prefill**. Otherwise nginx, the ALB's idle timeout, or CloudFront's 30 s origin timeout cuts a silent stream.
-- **Non-streaming `/v1/chat`** sends 200 immediately, then a space every 5 s until the JSON. Leading whitespace is valid JSON, so the ALB idle timer never fires (Break C).
+- **Non-streaming `/v1/chat`:** an answer ready within `JSON_HEARTBEAT_S` (5 s) is a plain response with its real status (200, or 502/503/504 on failure). A slower one commits to 200 and sends a space every 5 s of wall-clock time (also while tokens are arriving, since JSON mode doesn't send them) until the JSON. Leading whitespace is valid JSON, so the ALB idle timer never fires (Break C). A failure after the commit can only be an `{"error": ...}` body; `load-test/processor.js` counts those as `v1.error_body.*`, so Artillery doesn't report them as successes.
+- **Queue timeouts and 429s always come before the 200**, because admission runs before the response starts.
 - **Stop / disconnect:** the client abort cancels the gateway task, which closes the upstream HTTP stream, and llama-server frees the slot. `POST /stop` is a backstop for proxies that hide disconnects.
 - **Two bugs found and fixed while testing:**
   1. Starlette's `@app.middleware("http")` (BaseHTTPMiddleware) hides client disconnects from streaming responses. The middleware is now plain ASGI.
@@ -200,7 +203,11 @@ Why these keys:
 ### Auth and limits
 - **Chat UI:** JWT, with user = `sub` (the base gateway trusted `user_id` from the body; the notebook's spoofing attack).
 - **Local:** the gateway issues RS256 tokens from a per-process key, and the **same strict verifier** (W10 `verify_strict`, RS256 only) checks them. **AWS:** Cognito access tokens, with the JWKS cached and refetched on an unknown `kid`. The gateway **refuses `AUTH_MODE=local` inside ECS**.
-- **`/v1/chat`:** `x-api-key`. Keys come from Secrets Manager on AWS, and each key is a principal with its own (higher) limits, so a collapse test measures admission control rather than the per-key limit.
+- **`/v1/chat`:** `V1_AUTH` lists the accepted credentials (default `key,oauth`):
+  - `key`: `x-api-key`. Keys come from Secrets Manager on AWS, and each key is a principal with its own (higher) limits, so a collapse test measures admission control rather than the per-key limit.
+  - `oauth`: `Authorization: Bearer` with an OAuth2 **client-credentials** token. Locally the gateway's `POST /oauth2/token` issues it (RS256, `scope=mini-claude/chat`, 1 h). On AWS the same request goes to the Cognito domain's `/oauth2/token` (app client with a secret + resource server). The verifier is the same strict one, plus two checks: the client must be an allowed machine client (never the UI's client) and the scope must match. Machine and UI tokens are not interchangeable.
+  - `open`: no credential, for the professor's keyless curl and Artillery files. Every caller shares one `open` principal (its rate-limit bucket), admission control still applies, and `V1_OPEN_CIDRS` can restrict it to the graders' addresses (behind an ALB, the last `X-Forwarded-For` entry, with `TRUST_X_FORWARDED_FOR=true`). A credential that is sent is still checked: a wrong key is a 401, never a silent fall-back to anonymous.
+- **Origin verify** (the CloudFront secret header) applies only to `/api` and `/auth`, the browser's paths. The TAs hit the ALB directly for `/v1/chat` and `/debug/*`.
 
 ### Safety (course Break D)
 - **Architectural fix, the default:** no secret in the system prompt, so there is nothing to leak.
@@ -210,7 +217,7 @@ Why these keys:
 
 ## Testing
 
-`make test` runs 68 tests in about 40 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
+`make test` runs 84 tests in about 55 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
 
 | Suite | Covers |
 |---|---|
@@ -218,6 +225,7 @@ Why these keys:
 | `test_store.py` (moto) | sidebar order, ownership, retry-safe message ids, auto-title vs rename/delete, idempotency incl. stale takeover, buckets + refunds, lease expiry |
 | `test_llm_client.py` | stream + usage, first-token and inter-token timeouts, crash mid-stream, context exceeded → 413, unreachable, `/tokenize` + fallback |
 | `test_gateway.py` | `/v1/chat` contract and key, JSON heartbeats (C), queue full → 429 (A), long lane (B), disconnect frees the slot (C), no secret (D), 413, readiness, chat flow + events, isolation, rename/delete, idempotent replay, Stop, one-at-a-time, crash mid-stream (I), regenerate, overflow retry (H), trimming, **slow DynamoDB doesn't stall streams**, metrics |
+| `test_v1_access.py` | `V1_AUTH` open / CIDR allowlist (rightmost `X-Forwarded-For`) / OAuth client credentials (bad secret, wrong grant, wrong scope, UI and machine tokens not interchangeable), token endpoint hidden when off, open `/debug` without prompt text, origin check only on UI paths, fast answer = plain JSON, fast failure = real 502, wall-clock heartbeat while tokens flow, late failure = error body, `SIM_*` faults (503, stream cut, delays), `SIM_*` refused in ECS |
 | `test_worker.py` | title end to end, rename wins, no capacity → no receive (no DLQ), index + delete, late index after delete, failing handler → DLQ |
 
 ---
@@ -259,6 +267,36 @@ Max sustainable rate = 4 / 7.2 s = **0.56 req/s**.
 
 ---
 
+## AWS simulation ("poison pill")
+
+Two knobs make the laptop behave like the Fargate task before anything is deployed:
+
+1. **CPU cap** (`LLAMA_CPUS`, `LLAMA_THREADS` → compose `cpus:`): real slowness, so prefill, decode, queueing and the first-token timeout all behave as on Fargate. 1 CPU / 1 thread matches the course notebook (sweep in `results/sim-cpu-sweep.md`).
+2. **Injected faults** (`SIM_*`, in the thin client `llm_client.py` `SimFaults`):
+
+   | Variable | Effect | AWS event it stands for |
+   |---|---|---|
+   | `SIM_FIRST_TOKEN_DELAY_MS` | extra time before the first token | slow CPU prefill, cold page cache |
+   | `SIM_TOKEN_DELAY_MS` | extra time per token | slower decode (a weaker Fargate CPU draw) |
+   | `SIM_INTERRUPT_RATE` | cut that fraction of streams mid-answer (502, retryable) | inference task killed, OOM, deploy |
+   | `SIM_UNAVAILABLE_RATE` | answer that fraction with 503 "loading" | task still loading the model, scale-out lag |
+
+   All are 0 by default. The gateway logs a warning when any is on, shows them in `/debug/config`, and **refuses to start with them inside ECS**.
+
+`make up-aws-sim` applies the CPU preset and `V1_QUEUE_TIMEOUT_S=60`. Faults are opt-in: `make up-aws-sim SIM_INTERRUPT_RATE=0.05 SIM_UNAVAILABLE_RATE=0.02`. `make up` returns to normal.
+
+Measured with the preset (`results/sim-*`):
+
+| Run | Result |
+|---|---|
+| containment, keyless (`V1_AUTH=open`) | 12/12 × 200, 0 × 429, latency p50 10.0 s / p99 10.2 s, TTFB 5.07 s (the commit point) |
+| collapse, OAuth client credentials | 20 × 200, 10 × 429, 0 × 5xx, latency p50 31.9 s / p99 61.7 s |
+| 20 requests, interrupt 0.3 + unavailable 0.2 | 12 × 200, 3 × 502 interrupted, 5 × 503 loading: real status codes, nothing hidden in a 200 |
+
+**What it changed for AWS:** the `/v1/chat` queue timeout goes from 10 s (laptop) to about 60 s (two Fargate service times). Otherwise, at 24.5 s per request, a queued request would almost always time out. The first-token timeout of 120 s stays: the slowest measured TTFT under load was 0.5 s plus queue time. The 60 s queue timeout is also why the collapse p99 is 61.7 s: a waiting request is served or refused within a minute.
+
+---
+
 ## Build → Break → Defend (measured)
 
 "Base" = the unmodified W12 gateway (`capstone-llm-serving/services/gateway`) in front of the **same** llama-server. "Clone" = this repo. The course's own `break_scenarios.py` generates the traffic.
@@ -292,11 +330,15 @@ Max sustainable rate = 4 / 7.2 s = **0.56 req/s**.
 ## For the TAs: load-testing the deployed ALB
 
 1. Before the presentation, run `make capacity GATEWAY=http://<ALB DNS>` against the deployed stack. It prints the `duration` / `arrivalCount` for both course files (collapse ≈ 3× capacity, containment ≈ ⅓). Locally it printed collapse 101 over 60 s and containment 44 over 240 s. **AWS numbers will be lower, so use the AWS run.**
-2. The files in `load-test/` are the course files with one addition, the `x-api-key` header from `$LLM_API_KEY`:
-   ```bash
-   LLM_API_KEY=<key we give you> artillery run --target http://<ALB DNS> load-test/load-test-containment.yml
-   ```
-3. Read `vusers.session_length` for latency (see the measurement note above). 429s under collapse are the intended behavior.
+2. How the TAs get in (`V1_AUTH` on the gateway). **The graded AWS stack uses `oauth,open`** (decided 2026-12-13); `key` is local only:
+   - `open`: the course's own files and curls work unchanged, with no header.
+   - `oauth`: our copies in `load-test/` fetch a client-credentials token once (`processor.js` `addAuth`):
+     ```bash
+     LLM_CLIENT_ID=<id> LLM_CLIENT_SECRET=<secret> OAUTH_TOKEN_URL=<token url> \
+       artillery run --target http://<ALB DNS> load-test/load-test-containment.yml
+     ```
+   - `key`: `LLM_API_KEY=<key> artillery run ...` with the same files.
+3. Read `vusers.session_length` for latency (see the measurement note above). 429s under collapse are the intended behavior. `v1.error_body.*` counts answers that were 200 but carried an error (only possible after the 5 s commit).
 
 ---
 
@@ -316,7 +358,8 @@ Plan:
 - **Network:** S3 gateway VPC endpoint (no NAT fees for the model pull). Gateway → llama via Cloud Map DNS (no internal ALB idle timeout in the stream path, and about $16/mo saved). Public ALB idle timeout 300 s.
 - **Data and events:** DynamoDB table (+GSI, TTL), two SQS queues with DLQ alarms, OpenSearch t3.small behind `-c search=true`.
 - **Auth and UI:** Cognito (self sign-up). The UI on S3 + CloudFront, with `/api/*` → ALB using CachingDisabled + forwarded `Authorization` and an origin-verify secret from Secrets Manager.
-- **Config:** API keys in Secrets Manager, tunables in SSM.
+- **`/v1/chat` access:** `V1_AUTH=oauth,open`. Open keeps the professor's keyless files working; OAuth uses a Cognito app client with a secret (client-credentials grant) and a resource server scope `mini-claude/chat`, its client id passed as `OAUTH_CLIENT_IDS`.
+- **Config:** the OAuth client secret and the origin-verify secret in Secrets Manager, tunables in SSM.
 - **Teardown:** `make aws-destroy`.
 
 **Cost estimate (us-east-1, on demand):**
@@ -349,7 +392,7 @@ services/model_fetcher/         S3 -> task volume init container (AWS, from W12)
 services/web/                   UI (index.html, app.js, styles.css, vendor/) + nginx.conf
 infra/local/                    Prometheus, Grafana dashboard, ALB-like idle-timeout proxy (Break C)
 load-test/                      course containment + collapse (with x-api-key), TTFT ramp + processor.js
-scripts/                        measure_throughput, break_scenarios (course), break_local (H-K),
+scripts/                        measure_throughput, break_scenarios (course), break_local (H-K), llm_auth (key/OAuth),
                                  run_evidence.sh, summarize_artillery, seed (S3 upload)
-tests/                          fake_llama + 68 tests
+tests/                          fake_llama + 84 tests
 ```

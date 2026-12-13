@@ -13,7 +13,8 @@ Usage:
   python3 scripts/measure_throughput.py --url http://$ALB_DNS --slots 4
   LLM_API_KEY=... python3 scripts/measure_throughput.py --slots 4 --recommend   # MCC
 
-Mini Claude Clone changes (MCC): sends LLM_API_KEY as x-api-key; --recommend prints
+Mini Claude Clone changes (MCC): sends credentials from scripts/llm_auth.py (LLM_API_KEY,
+LLM_TOKEN or LLM_CLIENT_ID/SECRET; none in open mode); --recommend prints
 the Artillery phases to give the TAs (collapse ~3x capacity, containment ~1/3), and
 --json writes the numbers for the README.
 """
@@ -83,7 +84,8 @@ async def main():
     parser.add_argument("--json", help="write the measured numbers to this file")
     args = parser.parse_args()
 
-    headers = {"x-api-key": os.environ["LLM_API_KEY"]} if os.environ.get("LLM_API_KEY") else {}
+    from llm_auth import auth_headers   # MCC: x-api-key, OAuth bearer, or none (V1_AUTH=open)
+    headers = auth_headers(args.url)
     async with httpx.AsyncClient(timeout=httpx.Timeout(300.0), headers=headers) as client:
         print("Target: {}  slots: {}  max_tokens: {}\n".format(args.url, args.slots, args.max_tokens))
 

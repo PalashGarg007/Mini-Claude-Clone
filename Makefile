@@ -10,17 +10,26 @@ MODEL_FILE ?= Qwen3.5-2B-Q4_K_M.gguf
 MODEL_REPO ?= unsloth/Qwen3.5-2B-GGUF
 PY         := .venv/bin/python
 KEY        := $(shell printf "%s" "$(API_KEYS)" | cut -d, -f1 | cut -d: -f1)
+OAUTH_ID   := $(shell printf "%s" "$(OAUTH_CLIENTS)" | cut -d, -f1 | cut -d: -f1)
+OAUTH_SEC  := $(shell printf "%s" "$(OAUTH_CLIENTS)" | cut -d, -f1 | cut -d: -f2)
+# AWS simulation ("poison pill"): a CPU-capped llama-server, tuned so this laptop measures
+# like the course's Fargate task. Faults are opt-in on top, e.g.
+#   make up-aws-sim SIM_INTERRUPT_RATE=0.05 SIM_UNAVAILABLE_RATE=0.02
+AWS_SIM    := LLAMA_CPUS=$(or $(SIM_CPUS),1.0) LLAMA_THREADS=$(or $(SIM_THREADS),1) \
+              V1_QUEUE_TIMEOUT_S=$(or $(SIM_V1_QUEUE_TIMEOUT_S),60) \
+              SIM_INTERRUPT_RATE=$(or $(SIM_INTERRUPT_RATE),0) SIM_UNAVAILABLE_RATE=$(or $(SIM_UNAVAILABLE_RATE),0) \
+              SIM_TOKEN_DELAY_MS=$(or $(SIM_TOKEN_DELAY_MS),0) SIM_FIRST_TOKEN_DELAY_MS=$(or $(SIM_FIRST_TOKEN_DELAY_MS),0)
 GATEWAY    ?= http://localhost:8000
 COMPOSE    := docker compose
 PROFILES   := --profile search --profile monitoring
 RESULTS    := results
 
 help:  ## list targets
-	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-16s\033[0m %s\n",$$1,$$2}'
+	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-16s\033[0m %s\n",$$1,$$2}'
 
 # ---------------------------------------------------------------- setup
 env:  ## create .env with random local keys (once)
-	@test -f .env && echo ".env exists" || $(PY) -c "import re,secrets;s=open('.env.example').read();s=re.sub(r'(?m)^API_KEYS=.*$$','API_KEYS='+secrets.token_urlsafe(24)+':local-dev',s);s=re.sub(r'(?m)^INTERNAL_TOKEN=.*$$','INTERNAL_TOKEN='+secrets.token_urlsafe(24),s);open('.env','w').write(s);print('wrote .env')"
+	@test -f .env && echo ".env exists" || $(PY) -c "import re,secrets;s=open('.env.example').read();s=re.sub(r'(?m)^API_KEYS=.*$$','API_KEYS='+secrets.token_urlsafe(24)+':local-dev',s);s=re.sub(r'(?m)^INTERNAL_TOKEN=.*$$','INTERNAL_TOKEN='+secrets.token_urlsafe(24),s);s=re.sub(r'(?m)^OAUTH_CLIENTS=.*$$','OAUTH_CLIENTS=loadtest:'+secrets.token_urlsafe(24),s);open('.env','w').write(s);print('wrote .env')"
 
 venv:  ## python venv for tests and scripts
 	python3 -m venv .venv && .venv/bin/pip install -q --upgrade pip && .venv/bin/pip install -q -r requirements-dev.txt
@@ -42,6 +51,15 @@ up-all:  ## core + OpenSearch + Prometheus/Grafana
 	@$(MAKE) --no-print-directory wait
 	@echo "Grafana: http://localhost:3000   Prometheus: http://localhost:9090"
 
+up-open:  ## core stack with /v1/chat open too: the course's keyless curl and Artillery files work as-is
+	V1_AUTH=key,oauth,open $(COMPOSE) up -d --build
+	@$(MAKE) --no-print-directory wait
+
+up-aws-sim:  ## core stack slowed and made flaky like Fargate (CPU cap + SIM_* faults); `make up` undoes it
+	$(AWS_SIM) $(COMPOSE) up -d --build
+	@$(MAKE) --no-print-directory wait
+	@curl -s $(GATEWAY)/debug/config | $(PY) -c "import sys,json;print('sim:',json.load(sys.stdin)['sim'])"
+
 wait:
 	@echo -n "waiting for the model"; for i in $$(seq 1 90); do \
 	  curl -fs $(GATEWAY)/ready >/dev/null 2>&1 && { echo " ready: UI http://localhost:8080"; exit 0; }; echo -n .; sleep 2; done; \
@@ -58,6 +76,9 @@ ps:
 
 apikey:  ## print the local /v1/chat API key
 	@echo $(KEY)
+
+oauth-token:  ## print an OAuth2 client-credentials access token for /v1/chat (Authorization: Bearer)
+	@LLM_CLIENT_ID=$(OAUTH_ID) LLM_CLIENT_SECRET=$(OAUTH_SEC) $(PY) scripts/llm_auth.py $(GATEWAY)
 
 token:  ## print a dev JWT for user "dev" (for curl against /api)
 	@curl -s $(GATEWAY)/auth/dev-login -H 'Content-Type: application/json' -d '{"username":"dev"}' | $(PY) -c "import sys,json;print(json.load(sys.stdin)['token'])"
@@ -117,5 +138,6 @@ break-J:  ## memory pressure: Q8_0-sized settings under a tight memory limit
 break-K:  ## cold-cache stampede after a llama restart
 	$(PY) scripts/break_local.py stampede
 
-.PHONY: help env venv download-model up up-all wait down logs ps apikey token test capacity loadtest bench \
+.PHONY: help env venv download-model up up-all up-open up-aws-sim wait down logs ps apikey token oauth-token \
+        test capacity loadtest bench \
         break-A break-B break-C break-D break-H break-I break-J break-K

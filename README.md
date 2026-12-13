@@ -15,7 +15,7 @@
                  │
                  ▼
             gateway (FastAPI, async)  ◄── /v1/chat + x-api-key
-            ├─ auth        JWT (local issuer / Cognito) + API keys
+            ├─ auth        JWT (local issuer / Cognito); /v1: key | OAuth | open
             ├─ limits      token buckets rpm / itpm / otpm + per-user lease
             ├─ context     exact /tokenize counts, trim to 4,096-token slot
             ├─ ADMISSION   semaphore = 4 slots, priorities, bounded queue,
@@ -61,14 +61,19 @@
 | **Async facade over sync I/O** | `store.py` | every boto3 call runs in a thread, so streams never stall |
 | **Health vs readiness probes** | `main.py` | `/ready` returns 503 + Retry-After while the model loads |
 | **Retry with jitter** | `web/app.js` | the client honors Retry-After, so users don't come back in lockstep |
-| **Feature flags** | compose profiles | `search`, `monitoring` and `alb` are opt-in |
+| **Feature flags** | compose profiles, `.env` | `search`, `monitoring`, `alb` opt-in; `V1_AUTH` picks how `/v1/chat` is reached |
+| **OAuth2 client credentials** | `/oauth2/token`, `state.py` | machine-to-machine tokens for load tests; same request as Cognito's token URL |
+| **Fault injection ("poison pill")** | `llm_client.py` `SimFaults` | `SIM_*` in `.env` slows and breaks the model on purpose, to rehearse AWS locally |
 
 ---
 
 ## 3. Features covered
 
 - [x] Chat UI: sidebar, streaming Markdown and code, Stop, rename, delete, regenerate, history kept on reload
-- [x] Auth: JWT (RS256 strict verifier ported from W10), local dev login, Cognito-ready; API key on `/v1/chat`
+- [x] Auth: JWT (RS256 strict verifier ported from W10), local dev login, Cognito-ready
+- [x] `/v1/chat` access for graders, set by `V1_AUTH`: API key, OAuth client-credentials token, or **open** (the course's keyless files work unchanged)
+- [x] `/debug/slots`, `/debug/metrics`, `/debug/config` open for the course notebook (slot output carries no prompt text)
+- [x] AWS simulation ("poison pill"): CPU cap + injected slowness, stream cuts and cold-start 503s from `.env`
 - [x] Course contract `/v1/chat` unchanged (works with the course Artillery files and scripts)
 - [x] Admission control: 4 slots, bounded queue, priorities, long-prompt lane, 429 + Retry-After
 - [x] Per-user limits: requests/min, input tokens/min, output tokens/min, one answer at a time
@@ -78,7 +83,7 @@
 - [x] Search: OpenSearch, always filtered to the signed-in user
 - [x] Safety: no secret in the prompt by default; normalized filter with streaming hold-back
 - [x] Observability: Prometheus + Grafana dashboard (TTFT, tok/s, slots, queue, 429s); CloudWatch EMF for AWS
-- [x] Tests: 68 pytest tests, Artillery load tests, 8 Break scenarios with before/after evidence
+- [x] Tests: 84 pytest tests, Artillery load tests, 8 Break scenarios with before/after evidence
 - [ ] AWS deployment (CDK): designed, waiting for sign-off
 
 ---
@@ -112,13 +117,21 @@
 - **Bug in the measurement:** Artillery's `response_time` is time to first byte, which reads ~50 ms for a 5 s answer here, because the gateway sends heartbeats. Latency now comes from `session_length`.
 - **Bug in the proxy:** nginx cached the gateway's old IP after a restart. Fixed with a Docker DNS resolver.
 
+**Step 7: second review, grading contract.** A second review pointed out that everything was measured on a fast laptop, and that the TAs' tools would not match the clone. Changes:
+- **Keyless load tests:** the professor's curl and Artillery files send no key. `V1_AUTH=open` (`make up-open`) accepts them, still behind admission control and one shared rate-limit bucket, optionally limited to `V1_OPEN_CIDRS`. A wrong key is still a 401.
+- **OAuth instead of a shared key:** `POST /oauth2/token` (client credentials) issues a scoped token; on AWS the same request goes to Cognito's token URL. The load-test hook fetches it once and reuses it.
+- **Honest status codes:** a non-streaming answer that is ready within 5 s is now a plain response with its real status (a crash is a 502, not a 200 with an error body). Slower answers still commit to 200 and keep the connection warm with spaces, now timed on the wall clock even while tokens flow. Our Artillery hook counts the remaining "200 with an error body" cases (`v1.error_body.*`).
+- **Open `/debug/*`** for the notebook's slot-drain loops, with prompt text stripped.
+- **Origin check only on UI paths** (`/api`, `/auth`), so TAs can hit the ALB directly.
+- **AWS simulation ("poison pill"):** see section 5.
+
 ---
 
 ## 5. Test results
 
 Measured on an Apple M4 laptop, Docker (arm64), **CPU only, 4 threads**. These numbers are higher than Fargate's: the course notebook measured 19–33 aggregate tok/s there.
 
-**Unit and integration tests:** `make test` passes **68/68** in about 40 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
+**Unit and integration tests:** `make test` passes **84/84** in about 55 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
 
 **Capacity:**
 
@@ -144,6 +157,21 @@ Up to 4 users, TTFT stays under 0.6 s. Beyond that, the wait is visible queueing
 **Course Artillery files:**
 - **Containment:** 12/12 OK, p99 4.9 s.
 - **Collapse:** 30/30 OK, p99 8.9 s.
+
+**AWS simulation ("poison pill", `make up-aws-sim`).** The numbers above come from a laptop about 3× faster than Fargate, so the timeouts were never tested at Fargate speed. Capping llama-server's CPU reproduces the course's Fargate measurements ([results/sim-cpu-sweep.md](results/sim-cpu-sweep.md)):
+
+| llama-server CPU cap | single tok/s | aggregate tok/s | s/request at full load | max rate |
+|---|---|---|---|---|
+| **1 CPU, 1 thread (preset)** | **20.1** | **32.7** | **24.5** | **0.16 req/s** |
+| 1.5 CPU, 2 threads | 27.5 | 56.5 | 14.2 | 0.28 req/s |
+| 2 CPU, 2 threads | 37.3 | 75.8 | 10.6 | 0.38 req/s |
+| *Fargate 4 vCPU (course notebook)* | *12.8–22.9* | *19–33* | *25.8* | *0.10–0.17 req/s* |
+
+The course files, run against the preset (queue timeout 60 s):
+- **Containment, no credential** (`V1_AUTH=open`): 12/12 OK, **0 × 429**, latency p50 10.0 s / p99 10.2 s. Time to first byte was 5.07 s, the 5 s commit point.
+- **Collapse, OAuth token:** 20 × 200, **10 × 429**, 0 × 5xx, latency p50 31.9 s / p99 61.7 s. With Fargate speeds a 10 s queue timeout would shed most queued requests, so AWS needs about 60 s (two service times). The price is the 60 s p99.
+- **Injected faults** (`SIM_INTERRUPT_RATE=0.3`, `SIM_UNAVAILABLE_RATE=0.2`, 20 requests): 12 × 200, 3 × **502** interrupted, 5 × **503** loading. Every failure kept its real status code, so Artillery would see it.
+- `v1.error_body`: 0 in both runs.
 
 **Break → Defend** ("base" is the W12 gateway; "clone" is this repo):
 
@@ -180,28 +208,44 @@ make up               # starts the stack and waits until the model is loaded
 open http://localhost:8080   # sign in with any name
 ```
 
-**Optional extras:** `make up-all` adds OpenSearch, Grafana (http://localhost:3000) and Prometheus (http://localhost:9090).
+**Optional extras:**
+- `make up-all` adds OpenSearch, Grafana (http://localhost:3000) and Prometheus (http://localhost:9090).
+- `make up-open` also accepts `/v1/chat` with no credential, so the professor's files run unchanged.
+- `make up-aws-sim` caps the model's CPU and turns on the fault injection, so the laptop behaves like Fargate. `make up` turns it off again.
 
 **Test it:**
 
 ```bash
-make venv && make test                      # 68 tests, no Docker needed
+make venv && make test                      # 84 tests, no Docker needed
 make capacity                               # tok/s, max rate, Artillery settings for the TAs
 make loadtest                               # course containment + collapse, TTFT ramp
 make break-A                                # also break-B, -C, -D, -H, -I, -J, -K
 bash scripts/run_evidence.sh                # reruns everything into results/
 ```
 
-**Quick API check:**
+**Quick API check** (API key, then OAuth token):
 
 ```bash
 curl -s localhost:8000/v1/chat -H "x-api-key: $(make -s apikey)" -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Explain a load balancer in one sentence."}],"max_tokens":60}'
 ```
 
+```bash
+curl -s localhost:8000/v1/chat -H "Authorization: Bearer $(make -s oauth-token)" -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Explain a load balancer in one sentence."}],"max_tokens":60}'
+```
+
 **Stop:** `make down`. Data lives in memory, so it is cleared.
 
-**For the TAs:** run `make capacity GATEWAY=http://<ALB DNS>` on the deployed stack. Then run the course files in `load-test/` with `LLM_API_KEY=<key>`. Read latency from `vusers.session_length`; 429s under collapse are intended.
+**For the TAs:** the graded AWS stack runs with **`V1_AUTH=oauth,open`** (decided 2026-12-13): the professor's files work as they are, and OAuth is there for anyone who wants a token. The local default stays `key,oauth`; `make up-open` adds `open`.
+
+| Mode (`V1_AUTH`) | What the TA does |
+|---|---|
+| `open` | nothing: the course's own `load-test.yml`, `load-test-containment.yml` and curls work unchanged |
+| `oauth` | `LLM_CLIENT_ID=<id> LLM_CLIENT_SECRET=<secret> artillery run load-test/load-test.yml` (our copies fetch the token) |
+| `key` | `LLM_API_KEY=<key> artillery run load-test/load-test.yml` (local only; not enabled on the graded stack) |
+
+Before grading, run `make capacity GATEWAY=http://<ALB DNS>` on the deployed stack for the `duration` / `arrivalCount` values. Read latency from `vusers.session_length`. 429s under collapse are intended, and `v1.error_body.*` counts any 200 that carried an error.
 
 ---
 
@@ -214,5 +258,11 @@ curl -s localhost:8000/v1/chat -H "x-api-key: $(make -s apikey)" -H 'Content-Typ
 - **Secrets:** Secrets Manager.
 - **Cost:** about **$0.30–0.34/h (~$7–8/day)**, mostly the 4 vCPU inference task, NAT and ALB.
 - **Teardown:** `make aws-destroy`.
+- **Carried over from the review, to do in Phase 3:**
+  - keep the course's `cdk deploy -c inference_slots / alb_idle_timeout_s` keys and `LlmServingStack` output names, so `break_scenarios.py deploy` still works
+  - `V1_AUTH=oauth,open` on the graded stack; Cognito M2M app client + resource server for `oauth`; limit self sign-up
+  - `V1_QUEUE_TIMEOUT_S=60`, and a container health check on llama-server
+  - re-run Break C against the real 15 s ALB, plus a real client-abort test (client → ALB → slot freed)
+  - record `/proc/cpuinfo` on each deploy and re-run `make capacity` there
 
 Details and the hosting comparison are in [docs/DESIGN.md](docs/DESIGN.md#aws-phase-3-after-local-sign-off).

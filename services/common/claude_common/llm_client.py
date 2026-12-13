@@ -8,13 +8,19 @@
 Swap llama-server for vLLM or a hosted API by rewriting this file only. Errors
 come back as LlmError with a `kind` the gateway maps to HTTP status codes and
 to the retryable flag the UI uses.
+
+SimFaults ("poison pill", SIM_* env, off by default): because every generation passes
+through here, this is the one place to make a fast laptop behave like a slow, flaky
+Fargate task: a slower first token and decode, streams cut mid-answer, and 503s as if
+the task were still loading. The gateway refuses SIM_* inside ECS.
 """
 import asyncio
 import json
 import math
+import random
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import AsyncIterator, List, Optional, Union
 
 import anyio
@@ -68,6 +74,29 @@ class LlmError(Exception):
         self.n_prompt_tokens = n_prompt_tokens
 
 
+@dataclass
+class SimFaults:
+    first_token_delay_s: float = 0.0   # extra prefill time (Fargate CPU prefill is slower)
+    token_delay_s: float = 0.0         # extra time per streamed token (slower decode)
+    interrupt_rate: float = 0.0        # fraction of streams cut mid-answer (task killed, OOM)
+    unavailable_rate: float = 0.0      # fraction of requests answered 503 "loading" (cold start)
+    rng: random.Random = field(default_factory=random.Random, repr=False)
+
+    @classmethod
+    def from_settings(cls, s) -> "SimFaults":
+        return cls(s.sim_first_token_delay_ms / 1000, s.sim_token_delay_ms / 1000,
+                   s.sim_interrupt_rate, s.sim_unavailable_rate)
+
+    @property
+    def enabled(self) -> bool:
+        return any((self.first_token_delay_s, self.token_delay_s, self.interrupt_rate, self.unavailable_rate))
+
+    def public(self) -> dict:
+        return {"enabled": self.enabled, "first_token_delay_ms": self.first_token_delay_s * 1000,
+                "token_delay_ms": self.token_delay_s * 1000, "interrupt_rate": self.interrupt_rate,
+                "unavailable_rate": self.unavailable_rate}
+
+
 PROM_LINE = re.compile(r"^(llamacpp:[a-z_]+)(?:\{[^}]*\})?\s+([0-9.eE+-]+)$")
 
 
@@ -87,7 +116,9 @@ def estimate_tokens(text: str) -> int:
 
 class LlmClient:
     def __init__(self, base_url: str, http: httpx.AsyncClient, connect_timeout_s: float = 2.0,
-                 first_token_timeout_s: float = 120.0, inter_token_timeout_s: float = 60.0):
+                 first_token_timeout_s: float = 120.0, inter_token_timeout_s: float = 60.0,
+                 sim: Optional[SimFaults] = None):
+        self.sim = sim or SimFaults()
         self.base_url = base_url.rstrip("/")
         self.http = http
         self.connect_timeout_s = connect_timeout_s
@@ -116,6 +147,12 @@ class LlmClient:
         got_token = False
         finish_reason = None
         resp = None
+        sim = self.sim
+        if sim.unavailable_rate and sim.rng.random() < sim.unavailable_rate:
+            raise LlmError("loading", "simulated: task still loading (SIM_UNAVAILABLE_RATE)")
+        cut_after = (sim.rng.randint(1, max(1, max_tokens)) if sim.interrupt_rate
+                     and sim.rng.random() < sim.interrupt_rate else None)
+        sent = 0
         try:
             request = self.http.build_request("POST", self.base_url + "/v1/chat/completions", json=payload,
                                               timeout=timeout)
@@ -159,6 +196,13 @@ class LlmClient:
                     )
                 for choice in obj.get("choices") or []:
                     delta = choice.get("delta") or {}
+                    if (delta.get("reasoning_content") or delta.get("content")) and sim.enabled:
+                        if cut_after is not None and sent >= cut_after:
+                            raise LlmError("interrupted", "simulated: stream cut (SIM_INTERRUPT_RATE)")
+                        delay = sim.token_delay_s + (sim.first_token_delay_s if sent == 0 else 0.0)
+                        if delay:
+                            await asyncio.sleep(delay)
+                        sent += 1
                     if delta.get("reasoning_content"):
                         got_token = True
                         yield Thinking(delta["reasoning_content"])

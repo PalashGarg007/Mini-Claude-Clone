@@ -76,6 +76,19 @@ class Settings:
     api_keys: str = field(default_factory=lambda: _env("API_KEYS", ""))          # "key:principal,key2:p2" or JSON
     internal_token: str = field(default_factory=lambda: _env("INTERNAL_TOKEN", "dev-internal-token"))
     origin_verify: str = field(default_factory=lambda: _env("ORIGIN_VERIFY_SECRET", ""))
+    # /v1/chat (course load tests): which credentials are accepted, comma-separated:
+    #   key    x-api-key header (API_KEYS)
+    #   oauth  Authorization: Bearer <access token> from the OAuth2 client-credentials
+    #          grant (local: POST /oauth2/token; AWS: the Cognito domain's /oauth2/token)
+    #   open   no credential needed (the course's keyless curl / Artillery files), still
+    #          behind admission control and the shared "open" rate-limit bucket
+    v1_auth: str = field(default_factory=lambda: _env("V1_AUTH", "key,oauth"))
+    v1_open_cidrs: str = field(default_factory=lambda: _env("V1_OPEN_CIDRS", ""))      # "" = anyone
+    trust_forwarded_for: bool = field(default_factory=lambda: _bool("TRUST_X_FORWARDED_FOR", False))
+    oauth_clients: str = field(default_factory=lambda: _env("OAUTH_CLIENTS", ""))      # local: "id:secret,..."
+    oauth_client_ids: str = field(default_factory=lambda: _env("OAUTH_CLIENT_IDS", ""))  # cognito: allowed M2M clients
+    oauth_scope: str = field(default_factory=lambda: _env("OAUTH_SCOPE", "mini-claude/chat"))
+    oauth_token_ttl_s: int = field(default_factory=lambda: _int("OAUTH_TOKEN_TTL_S", 3600))
 
     # storage, events, search
     aws_region: str = field(default_factory=lambda: _env("AWS_REGION", _env("AWS_DEFAULT_REGION", "us-east-1")))
@@ -99,10 +112,24 @@ class Settings:
     metric_namespace: str = field(default_factory=lambda: _env("METRIC_NAMESPACE", "INFO7375/ClaudeClone"))
     metrics_poll_s: float = field(default_factory=lambda: _float("METRICS_POLL_S", 2.0))
     expose_debug: bool = field(default_factory=lambda: _bool("EXPOSE_DEBUG", True))
+    # /debug/slots|metrics|config without a credential (the course notebook curls them);
+    # slot output is reduced to id / n_ctx / is_processing, so no prompt text leaks
+    debug_open: bool = field(default_factory=lambda: _bool("DEBUG_OPEN", True))
+
+    # AWS simulation ("poison pill"): faults injected in the thin client so a fast laptop
+    # behaves like a slow, flaky Fargate task. All 0 = off. Refused inside ECS.
+    sim_first_token_delay_ms: float = field(default_factory=lambda: _float("SIM_FIRST_TOKEN_DELAY_MS", 0))
+    sim_token_delay_ms: float = field(default_factory=lambda: _float("SIM_TOKEN_DELAY_MS", 0))
+    sim_interrupt_rate: float = field(default_factory=lambda: _float("SIM_INTERRUPT_RATE", 0))
+    sim_unavailable_rate: float = field(default_factory=lambda: _float("SIM_UNAVAILABLE_RATE", 0))
 
     # worker
     gateway_url: str = field(default_factory=lambda: _env("GATEWAY_URL", "http://localhost:8000"))
     title_max_tokens: int = field(default_factory=lambda: _int("TITLE_MAX_TOKENS", 16))
+
+
+def methods(raw: str) -> set:
+    return {m.strip().lower() for m in (raw or "").split(",") if m.strip()}
 
 
 def running_in_ecs() -> bool:

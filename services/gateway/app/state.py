@@ -9,10 +9,10 @@ from fastapi import Header, HTTPException, Request
 
 from claude_common import metrics as M
 from claude_common.admission import Admission
-from claude_common.auth import Authenticator, AuthError, parse_api_keys, principal_for_key
-from claude_common.config import Settings, running_in_ecs
+from claude_common.auth import Authenticator, AuthError, ip_allowed, parse_api_keys, principal_for_key
+from claude_common.config import Settings, methods, running_in_ecs
 from claude_common.events import EventPublisher, make_sqs, resolve_queue_url
-from claude_common.llm_client import LlmClient
+from claude_common.llm_client import LlmClient, SimFaults
 from claude_common.safety import make_safety_filter
 from claude_common.search import SearchClient
 from claude_common.store import Store, make_table
@@ -38,13 +38,17 @@ class State:
         self.auth = auth
         self.search = search
         self.llm = LlmClient(settings.inference_url, http, settings.connect_timeout_s,
-                             settings.first_token_timeout_s, settings.inter_token_timeout_s)
+                             settings.first_token_timeout_s, settings.inter_token_timeout_s,
+                             sim=SimFaults.from_settings(settings))
         self.llama_deferred = 0.0
         self.llama_up = False
         self.admission = Admission(settings.slots, settings.max_queue, settings.long_prompt_lanes,
                                    deferred_fn=lambda: self.llama_deferred)
         self.safety = make_safety_filter(settings.safety_mode, settings.safety_secret)
         self.api_keys = parse_api_keys(settings.api_keys)
+        self.v1_methods = methods(settings.v1_auth)
+        self.oauth_clients = parse_api_keys(settings.oauth_clients)        # client_id -> secret (local)
+        self.oauth_client_ids = set(self.oauth_clients) | methods(settings.oauth_client_ids)
         self.emf = M.Emf(settings.emit_emf, settings.metric_namespace)
         self.active: Dict[str, asyncio.Queue] = {}    # chat_id -> control queue (Stop button)
         self._system_tokens: Optional[int] = None
@@ -89,6 +93,11 @@ class State:
 def build_state(settings: Settings, http: httpx.AsyncClient) -> State:
     if settings.auth_mode == "local" and running_in_ecs():
         raise RuntimeError("AUTH_MODE=local is refused inside ECS: anyone could mint tokens")
+    if SimFaults.from_settings(settings).enabled and running_in_ecs():
+        raise RuntimeError("SIM_* fault injection is a local tool and is refused inside ECS")
+    unknown = methods(settings.v1_auth) - {"key", "oauth", "open"}
+    if unknown or not methods(settings.v1_auth):
+        raise RuntimeError("V1_AUTH must list key, oauth and/or open (got {!r})".format(settings.v1_auth))
     store = Store(make_table(settings.table_name, settings.aws_region, settings.dynamodb_endpoint))
     sqs = make_sqs(settings.aws_region, settings.sqs_endpoint)
     urls = []
@@ -122,12 +131,62 @@ async def current_user(request: Request, authorization: Optional[str] = Header(d
     return {"sub": claims["sub"], "username": claims.get("username") or claims.get("email") or claims["sub"]}
 
 
-def api_key_principal(request: Request, x_api_key: Optional[str] = Header(default=None)) -> str:
+def client_ip(request: Request, trust_forwarded_for: bool) -> str:
+    """The caller's IP. Behind an ALB the real client is the LAST X-Forwarded-For entry
+    (the one the ALB appended); earlier entries are whatever the client claimed."""
+    xff = request.headers.get("x-forwarded-for", "")
+    if trust_forwarded_for and xff:
+        return xff.split(",")[-1].strip()
+    return request.client.host if request.client else ""
+
+
+def _unauthorized(st: State, detail: str) -> HTTPException:
+    challenge = ", ".join(m for m in ("Bearer" if "oauth" in st.v1_methods else "",
+                                      "ApiKey" if "key" in st.v1_methods else "") if m) or "Bearer"
+    return HTTPException(status_code=401, detail=detail, headers={"WWW-Authenticate": challenge})
+
+
+async def v1_principal(request: Request, x_api_key: Optional[str] = Header(default=None),
+                       authorization: Optional[str] = Header(default=None)) -> str:
+    """Who is calling /v1/chat (V1_AUTH). A credential that is sent is always checked, even
+    in open mode: a wrong key is a 401, never a silent fall-back to anonymous."""
     st = get_state(request)
-    principal = principal_for_key(st.api_keys, x_api_key)
-    if principal is None:
-        raise HTTPException(status_code=401, detail="missing or invalid x-api-key")
-    return principal
+    key = (x_api_key or "").strip()
+    bearer = (authorization or "")[7:].strip() if (authorization or "").lower().startswith("bearer ") else ""
+    if key:
+        if "key" not in st.v1_methods:
+            raise _unauthorized(st, "API keys are not accepted here (V1_AUTH)")
+        principal = principal_for_key(st.api_keys, key)
+        if principal is None:
+            raise _unauthorized(st, "invalid x-api-key")
+        return principal
+    if bearer:
+        if "oauth" not in st.v1_methods:
+            raise _unauthorized(st, "bearer tokens are not accepted here (V1_AUTH)")
+        try:
+            claims = await st.auth.verify_machine(bearer, st.oauth_client_ids, st.s.oauth_scope)
+        except AuthError as exc:
+            raise _unauthorized(st, str(exc))
+        except httpx.HTTPError:
+            raise HTTPException(status_code=503, detail="identity provider unreachable")
+        return "oauth:" + claims["client_id"]
+    if "open" in st.v1_methods:
+        if not ip_allowed(client_ip(request, st.s.trust_forwarded_for), st.s.v1_open_cidrs):
+            raise HTTPException(status_code=403, detail="this address may not use the open endpoint")
+        return "open"
+    raise _unauthorized(st, "credential required: " + " or ".join(
+        {"key": "x-api-key", "oauth": "Authorization: Bearer"}[m] for m in sorted(st.v1_methods)))
+
+
+async def debug_access(request: Request, x_api_key: Optional[str] = Header(default=None),
+                       authorization: Optional[str] = Header(default=None)) -> None:
+    """/debug/*: open when DEBUG_OPEN (the course notebook curls it with no credential),
+    otherwise the same credentials as /v1/chat. 404 when EXPOSE_DEBUG is off."""
+    st = get_state(request)
+    if not st.s.expose_debug:
+        raise HTTPException(status_code=404)
+    if not st.s.debug_open:
+        await v1_principal(request, x_api_key, authorization)
 
 
 def internal_only(request: Request, x_internal_token: Optional[str] = Header(default=None)) -> None:

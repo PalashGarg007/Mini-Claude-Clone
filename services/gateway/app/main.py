@@ -1,7 +1,9 @@
 """Mini Claude Clone gateway: the only door to the model.
 
   /api/*        chat UI (JWT)            routes_chat.py
-  /v1/chat      course contract (key)    routes_v1.py
+  /v1/chat      course contract          routes_v1.py   (V1_AUTH: key | oauth | open)
+  /oauth2/token client credentials       routes_internal.py (local issuer; Cognito on AWS)
+  /debug/*      course notebook curls    routes_internal.py (open by default, no prompt text)
   /internal/*   worker (shared token)    routes_internal.py
   /health       liveness: the process is up (deliberately NOT tied to llama-server,
                 so a slow model load never makes the ALB kill healthy gateways)
@@ -23,7 +25,9 @@ from claude_common.config import Settings
 from . import routes_chat, routes_internal, routes_v1
 from .state import build_state, log
 
-OPEN_PATHS = ("/health", "/ready", "/metrics")
+# Only the browser's paths come through CloudFront; the TAs load-test the ALB directly
+# (/v1/chat, /debug/*), so the origin check must not apply to them.
+ORIGIN_CHECKED = ("/api/", "/auth/")
 
 
 @asynccontextmanager
@@ -38,7 +42,10 @@ async def lifespan(app: FastAPI):
             await st.search.ensure_index()
     log(event="startup", inference_url=settings.inference_url, slots=settings.slots, ctx_per_slot=settings.ctx_per_slot,
         auth_mode=settings.auth_mode, safety_mode=settings.safety_mode, search=st.search.enabled,
-        queue=bool(st.events.queue_url), api_keys=len(st.api_keys))
+        queue=bool(st.events.queue_url), api_keys=len(st.api_keys), v1_auth=sorted(st.v1_methods),
+        oauth_clients=len(st.oauth_client_ids), sim=st.llm.sim.public())
+    if st.llm.sim.enabled:
+        log(event="WARNING_sim_faults_on", detail="SIM_* fault injection is active: local AWS simulation only")
     yield
     poller.cancel()
     await http.aclose()
@@ -48,7 +55,8 @@ app = FastAPI(title="Mini Claude Clone gateway", lifespan=lifespan)
 
 
 class OriginVerify:
-    """On AWS, CloudFront adds a secret header; requests that skip CloudFront are refused.
+    """On AWS, CloudFront adds a secret header; UI requests (/api, /auth) that skip
+    CloudFront are refused. /v1/chat, /debug, /health, /ready and /metrics are not checked.
 
     A plain ASGI middleware on purpose: Starlette's @app.middleware("http")
     (BaseHTTPMiddleware) wraps `receive` and hides the client's disconnect from
@@ -62,7 +70,7 @@ class OriginVerify:
             mcc = getattr(scope["app"].state, "mcc", None)
             secret = mcc.s.origin_verify if mcc else ""
             path = scope.get("path", "")
-            if secret and not path.startswith(OPEN_PATHS) and not path.startswith("/internal/"):
+            if secret and path.startswith(ORIGIN_CHECKED):
                 presented = dict(scope.get("headers") or []).get(b"x-origin-verify", b"").decode()
                 if not hmac.compare_digest(presented, secret):
                     await JSONResponse({"error": "forbidden"}, status_code=403)(scope, receive, send)

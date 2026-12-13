@@ -1,0 +1,4 @@
+20 keyless requests with SIM_INTERRUPT_RATE=0.3 SIM_UNAVAILABLE_RATE=0.2:
+  HTTP 200 ok           x12
+  HTTP 502 interrupted  x3
+  HTTP 503 loading      x5

@@ -108,9 +108,9 @@ SCENARIOS = {
 }
 
 
-def auth_headers() -> dict:  # MCC
-    key = os.environ.get("LLM_API_KEY")
-    return {"x-api-key": key} if key else {}
+def auth_headers() -> dict:  # MCC: x-api-key, OAuth bearer, or none (scripts/llm_auth.py)
+    from llm_auth import auth_headers as pick
+    return pick(base_url())
 
 
 def base_url() -> str:

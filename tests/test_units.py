@@ -5,7 +5,8 @@ import time
 import pytest
 
 from claude_common.admission import BACKGROUND, USER, Admission, Rejected
-from claude_common.auth import (AuthError, Authenticator, LocalIssuer, b64u, decode_unverified, parse_api_keys,
+from claude_common.auth import (AuthError, Authenticator, LocalIssuer, b64u, check_client_secret, decode_unverified,
+                                 ip_allowed, parse_api_keys,
                                 principal_for_key, verify_strict)
 from claude_common.context import TEMPLATE_OVERHEAD, PromptTooLarge, clamp_max_tokens, plan_context
 from claude_common.ratelimit import per_minute, refill
@@ -209,6 +210,28 @@ def test_api_keys():
     assert principal_for_key(keys, "k2") == "ta" and principal_for_key(keys, "nope") is None
     assert principal_for_key(keys, None) is None
     assert parse_api_keys('{"abc": "grader"}') == {"abc": "grader"}
+
+
+async def test_machine_token_needs_allowed_client_and_scope():
+    a = Authenticator("local", local_key_bits=1024)
+    tok = a.local.issue_client("loadtest", "mini-claude/chat")
+    assert (await a.verify_machine(tok, {"loadtest"}, "mini-claude/chat"))["sub"] == "loadtest"
+    with pytest.raises(AuthError, match="client"):
+        await a.verify_machine(tok, {"someone-else"}, "mini-claude/chat")
+    with pytest.raises(AuthError, match="scope"):
+        await a.verify_machine(a.local.issue_client("loadtest", "other/scope"), {"loadtest"}, "mini-claude/chat")
+    with pytest.raises(AuthError, match="client"):          # a UI user's token is not a machine token
+        await a.verify_machine(a.local.issue("alice"), {"loadtest", "mini-claude-local-spa"}, "mini-claude/chat")
+    with pytest.raises(AuthError, match="client"):          # and a machine token is not a UI token
+        await a.verify(tok)
+
+
+def test_client_secret_and_ip_allowlist():
+    clients = parse_api_keys("loadtest:s3cret")
+    assert check_client_secret(clients, "loadtest", "s3cret")
+    assert not check_client_secret(clients, "loadtest", "wrong") and not check_client_secret(clients, "nobody", "")
+    assert ip_allowed("1.2.3.4", "") and ip_allowed("10.1.2.3", "10.0.0.0/8, 192.168.0.0/16")
+    assert not ip_allowed("8.8.8.8", "10.0.0.0/8") and not ip_allowed("not-an-ip", "10.0.0.0/8")
 
 
 # ---------------------------------------------------------------------- token buckets

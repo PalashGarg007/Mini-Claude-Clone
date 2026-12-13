@@ -5,16 +5,22 @@ Response {"text", "blocked", "output_tokens", "thinking_tokens", "ttft_ms", "tot
 Stream   data: {"type":"delta","text":...} ... then {"type":"done",...} or {"type":"error",...}
 
 What changed versus the W12 base (each one a course Break scenario):
-  * x-api-key required; the key's principal owns the limits (body user_id is a label).
-  * Admission control BEFORE the response starts: a full queue is an immediate 429 with
-    Retry-After (Break A), instead of an unbounded wait inside llama-server.
-  * Non-streaming answers send status 200 at once, then a space every JSON_HEARTBEAT_S
-    seconds until the JSON body: the load balancer's idle timer never fires (Break C).
+  * V1_AUTH decides the credential (x-api-key, OAuth bearer, or open); the principal owns
+    the limits (body user_id is only a label).
+  * Admission control BEFORE the response starts: a full queue or a queue timeout is an
+    immediate 429 with Retry-After (Break A), instead of an unbounded wait inside llama.
+  * Non-streaming answers: if the answer is ready within JSON_HEARTBEAT_S it is a normal
+    response with its REAL status (200, or 502/503/504 on failure), so load tests see
+    true latency and true errors. A slower answer commits to 200 and sends a space every
+    JSON_HEARTBEAT_S (wall clock, even while tokens flow) until the JSON body: the load
+    balancer's idle timer never fires (Break C). A failure after that point can only be
+    an {"error": ...} body; load-test/processor.js counts those (v1.error_body).
   * Client disconnect cancels the upstream stream, so an abandoned request stops holding
     a slot (Break C's "the work isn't cancelled").
   * Long prompts take the long-prompt lane (Break B); no secret in the prompt (Break D).
 """
 import json
+import time
 from typing import List
 
 import anyio
@@ -29,7 +35,7 @@ from claude_common.llm_client import LlmError
 
 from .core import HEARTBEAT, GenRequest, Stats, generate, with_heartbeat
 from .guards import record, refund_output, rejected, take_limits
-from .state import api_key_principal, get_state, log
+from .state import get_state, log, v1_principal
 
 router = APIRouter()
 
@@ -51,7 +57,7 @@ def _sse(obj: dict) -> str:
 
 
 @router.post("/v1/chat")
-async def v1_chat(req: ChatRequest, request: Request, principal: str = Depends(api_key_principal)):
+async def v1_chat(req: ChatRequest, request: Request, principal: str = Depends(v1_principal)):
     st = get_state(request)
     msgs = [m.model_dump() for m in req.messages]
 
@@ -83,9 +89,22 @@ async def v1_chat(req: ChatRequest, request: Request, principal: str = Depends(a
     stats = Stats()
     agen = generate(st.admission, st.llm, st.safety, gr, stats, st.s.long_prompt_tokens,
                     st.s.temperature, st.s.enable_thinking, ticket=ticket)
-    body = _stream_body(st, gr, stats, agen, req) if req.stream else _json_body(st, gr, stats, agen, req)
-    media = "text/event-stream" if req.stream else "application/json"
-    return StreamingResponse(body, media_type=media, headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    if req.stream:
+        return StreamingResponse(_stream_body(st, gr, stats, agen, req), media_type="text/event-stream",
+                                 headers=headers)
+
+    events = _json_events(st, gr, stats, agen, req)
+    try:   # grace window: a quick answer (or a quick failure) gets a normal response
+        first = await events.__anext__()
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            await events.aclose()
+        raise
+    if first[0] == "final":
+        await events.aclose()
+        return JSONResponse(first[2], status_code=first[1], headers={"Cache-Control": "no-cache"})
+    return StreamingResponse(_committed_json(events), media_type="application/json", headers=headers)
 
 
 async def _finish(st, gr, stats, outcome, req):
@@ -98,12 +117,19 @@ async def _finish(st, gr, stats, outcome, req):
         total_ms=stats.total_ms, tokens_per_second=stats.tokens_per_second)
 
 
-async def _json_body(st, gr, stats, agen, req):
+async def _json_events(st, gr, stats, agen, req):
+    """Yields ("space",) whenever JSON_HEARTBEAT_S passed without a byte for the client,
+    then ("final", status, payload) once. The heartbeat clock is wall time since the last
+    space, so it also fires while tokens are arriving (they are not sent in JSON mode)."""
     parts, blocked, outcome, error = [], None, "ok", None
+    interval = st.s.json_heartbeat_s
+    last = time.monotonic()
     try:
-        async for ev in with_heartbeat(agen, st.s.json_heartbeat_s):
+        async for ev in with_heartbeat(agen, interval):
+            if time.monotonic() - last >= interval:
+                last = time.monotonic()
+                yield ("space",)
             if ev is HEARTBEAT:
-                yield " "                      # keeps every proxy's idle timer alive
                 continue
             kind, value = ev
             if kind == "delta":
@@ -118,12 +144,23 @@ async def _json_body(st, gr, stats, agen, req):
         raise
     await _finish(st, gr, stats, outcome, req)
     if error is not None:
-        yield json.dumps({"error": "upstream", "kind": error.kind, "status": error.status,
-                          "retryable": error.retryable, "detail": error.detail[:300], **stats.public()})
+        yield ("final", error.status, {"error": "upstream", "kind": error.kind, "status": error.status,
+                                       "retryable": error.retryable, "detail": error.detail[:300], **stats.public()})
     elif blocked:
-        yield json.dumps({"text": "I can't share that.", "blocked": True, **stats.public()})
+        yield ("final", 200, {"text": "I can't share that.", "blocked": True, **stats.public()})
     else:
-        yield json.dumps({"text": "".join(parts), "blocked": False, **stats.public()})
+        yield ("final", 200, {"text": "".join(parts), "blocked": False, **stats.public()})
+
+
+async def _committed_json(events):
+    """The slow path: status 200 is already promised, so keep the connection warm."""
+    try:
+        yield " "
+        async for item in events:
+            yield " " if item[0] == "space" else json.dumps(item[2])
+    finally:
+        with anyio.CancelScope(shield=True):
+            await events.aclose()
 
 
 async def _stream_body(st, gr, stats, agen, req):

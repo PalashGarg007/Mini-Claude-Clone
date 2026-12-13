@@ -1,22 +1,26 @@
-"""Internal endpoints for the worker (x-internal-token), plus auth bootstrap and debug.
+"""Internal endpoints for the worker (x-internal-token), plus auth bootstrap, the local
+OAuth2 token endpoint, and debug.
 
 The worker never calls llama-server directly: it goes through /internal/complete at
 BACKGROUND priority, so the same admission control decides, and a title job can never
 take a slot an interactive user is waiting for (no /slots race, one semaphore).
 """
+import base64
 from typing import List
+from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from claude_common.admission import BACKGROUND, Rejected
+from claude_common.auth import check_client_secret
 from claude_common.context import TEMPLATE_OVERHEAD
 from claude_common.llm_client import LlmError
 
 from .core import GenRequest, Stats, generate
 from .guards import record, rejected
-from .state import api_key_principal, get_state, internal_only
+from .state import debug_access, get_state, internal_only
 
 router = APIRouter()
 
@@ -80,34 +84,78 @@ async def dev_login(body: DevLogin, request: Request):
     return {"token": st.auth.local.issue(body.username), "username": body.username.strip()}
 
 
-# ---------------------------------------------------------------------- debug (API key)
-@router.get("/debug/slots", dependencies=[Depends(api_key_principal)])
-async def debug_slots(request: Request):
+# ---------------------------------------------------------------------- OAuth2 (local)
+def _oauth_error(code: str, status: int = 400) -> JSONResponse:
+    headers = {"WWW-Authenticate": "Basic"} if status == 401 else {}
+    return JSONResponse({"error": code}, status_code=status, headers=headers)
+
+
+@router.post("/oauth2/token")
+async def oauth_token(request: Request):
+    """OAuth2 client-credentials grant (RFC 6749 4.4), the same request shape as Cognito's
+    /oauth2/token, so scripts and load tests only change the token URL on AWS.
+
+    curl -u <client_id>:<secret> -d grant_type=client_credentials localhost:8000/oauth2/token
+    """
     st = get_state(request)
-    if not st.s.expose_debug:
+    if st.s.auth_mode != "local" or st.auth.local is None or "oauth" not in st.v1_methods:
         raise HTTPException(status_code=404)
-    return await st.llm.slots()
+    form = {k: v[0] for k, v in parse_qs((await request.body()).decode("utf-8", "replace")).items()}
+    client_id, secret = form.get("client_id", ""), form.get("client_secret", "")
+    basic = request.headers.get("authorization", "")
+    if basic.lower().startswith("basic "):
+        try:
+            client_id, _, secret = base64.b64decode(basic[6:].strip()).decode().partition(":")
+        except ValueError:
+            return _oauth_error("invalid_client", 401)
+    if form.get("grant_type") != "client_credentials":
+        return _oauth_error("unsupported_grant_type")
+    if not check_client_secret(st.oauth_clients, client_id, secret):
+        return _oauth_error("invalid_client", 401)
+    scope = form.get("scope") or st.s.oauth_scope
+    if scope.split() != [st.s.oauth_scope]:
+        return _oauth_error("invalid_scope")
+    ttl = st.s.oauth_token_ttl_s
+    return JSONResponse({"access_token": st.auth.local.issue_client(client_id, scope, ttl), "token_type": "Bearer",
+                         "expires_in": ttl, "scope": scope}, headers={"Cache-Control": "no-store"})
 
 
-@router.get("/debug/metrics", dependencies=[Depends(api_key_principal)])
+# ---------------------------------------------------------------------- debug
+SLOT_FIELDS = ("id", "n_ctx", "is_processing")
+
+
+@router.get("/debug/slots", dependencies=[Depends(debug_access)])
+async def debug_slots(request: Request):
+    """llama-server /slots reduced to id / n_ctx / is_processing (+ tokens decoded): enough
+    for the course's slot-drain loops, and no prompt text, so it is safe without a key."""
+    st = get_state(request)
+    out = []
+    for slot in await st.llm.slots():
+        item = {k: slot.get(k) for k in SLOT_FIELDS if k in slot}
+        n_decoded = (slot.get("next_token") or {}).get("n_decoded") if isinstance(slot.get("next_token"), dict) else None
+        if n_decoded is not None:
+            item["n_decoded"] = n_decoded
+        out.append(item)
+    return out
+
+
+@router.get("/debug/metrics", dependencies=[Depends(debug_access)])
 async def debug_metrics(request: Request):
     st = get_state(request)
-    if not st.s.expose_debug:
-        raise HTTPException(status_code=404)
     return PlainTextResponse(await st.llm.metrics_text())
 
 
-@router.get("/debug/config", dependencies=[Depends(api_key_principal)])
+@router.get("/debug/config", dependencies=[Depends(debug_access)])
 async def debug_config(request: Request):
     st = get_state(request)
-    if not st.s.expose_debug:
-        raise HTTPException(status_code=404)
     s = st.s
     return {"slots": s.slots, "ctx_per_slot": s.ctx_per_slot, "max_queue": s.max_queue,
             "queue_timeout_s": s.queue_timeout_s, "v1_queue_timeout_s": s.v1_queue_timeout_s,
             "long_prompt_tokens": s.long_prompt_tokens, "first_token_timeout_s": s.first_token_timeout_s,
             "inter_token_timeout_s": s.inter_token_timeout_s, "safety_mode": s.safety_mode,
             "demo_secret_in_prompt": s.demo_secret_in_prompt, "enable_thinking": s.enable_thinking,
+            "v1_auth": sorted(st.v1_methods), "json_heartbeat_s": s.json_heartbeat_s,
+            "sim": st.llm.sim.public(),
             "limits": {"rpm": s.rpm, "itpm": s.itpm, "otpm": s.otpm, "v1_rpm": s.v1_rpm, "v1_otpm": s.v1_otpm},
             "admission": {"in_use": st.admission.in_use, "queued_user": st.admission.queued_user,
                           "ewma_service_s": round(st.admission.ewma_s, 2)}}

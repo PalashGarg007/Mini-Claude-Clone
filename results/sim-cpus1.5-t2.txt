@@ -1,0 +1,34 @@
+Target: http://localhost:8000  slots: 4  max_tokens: 200
+
+Warming up (first request may include model page-in)...
+Phase 1 - one request at a time:
+  requests ok / failed      : 3 / 0
+  output tokens (median)    : 200
+  TTFT ms (median)          : 64
+  tokens/s per request (med): 27.5
+  seconds per request (med) : 7.3
+
+Phase 2 - 4 requests at once (all slots busy):
+  requests ok / failed      : 4 / 0
+  output tokens (median)    : 200
+  TTFT ms (median)          : 232
+  tokens/s per request (med): 14.4
+  seconds per request (med) : 14.2
+
+Aggregate tokens/s at full load : 56.5
+Single-slot tokens/s            : 27.5
+Scaling efficiency              : 51% of perfect (4 slots x single)
+
+Little's Law with YOUR numbers (seconds per request at full load = 14.2s):
+  max sustainable arrival rate with 4 slots: 0.28 requests/s
+      arrivals/s    slots needed
+            0.10             1.4
+            0.25             3.5
+            0.50             7.1
+            1.00            14.2
+            2.00            28.3
+            5.00            70.8
+
+Caveat: 'slots needed' assumes each slot keeps the full-load speed.
+Adding slots on the same vCPUs makes every request slower, so the
+real number is higher. Re-run with a different inference_slots to see.
