@@ -1,0 +1,365 @@
+{
+  "aggregate": {
+    "period": 1797219210000,
+    "counters": {
+      "vusers.created_by_name.streaming chat": 4,
+      "vusers.created": 4,
+      "stream.codes.200": 12,
+      "output_tokens": 1440,
+      "vusers.failed": 0,
+      "vusers.completed": 4
+    },
+    "rates": {},
+    "firstCounterAt": 1797219193495,
+    "firstHistogramAt": 1797219201288,
+    "lastCounterAt": 1797219218470,
+    "lastHistogramAt": 1797219218470,
+    "firstMetricAt": 1797219193495,
+    "lastMetricAt": 1797219218470,
+    "summaries": {
+      "ttft_ms": {
+        "min": 105,
+        "max": 356,
+        "count": 12,
+        "mean": 213.5,
+        "p50": 198.4,
+        "median": 198.4,
+        "p75": 210.6,
+        "p90": 214.9,
+        "p95": 333.7,
+        "p99": 333.7,
+        "p999": 333.7
+      },
+      "total_ms": {
+        "min": 7760,
+        "max": 8345,
+        "count": 12,
+        "mean": 8108.1,
+        "p50": 8186.6,
+        "median": 8186.6,
+        "p75": 8186.6,
+        "p90": 8186.6,
+        "p95": 8352,
+        "p99": 8352,
+        "p999": 8352
+      },
+      "tokens_per_second": {
+        "min": 14.9,
+        "max": 15.9,
+        "count": 12,
+        "mean": 15.2,
+        "p50": 15,
+        "median": 15,
+        "p75": 15.3,
+        "p90": 15.6,
+        "p95": 15.6,
+        "p99": 15.6,
+        "p999": 15.6
+      },
+      "vusers.session_length": {
+        "min": 24196.8,
+        "max": 24458.4,
+        "count": 4,
+        "mean": 24325.3,
+        "p50": 24107.7,
+        "median": 24107.7,
+        "p75": 24594.7,
+        "p90": 24594.7,
+        "p95": 24594.7,
+        "p99": 24594.7,
+        "p999": 24594.7
+      }
+    },
+    "histograms": {
+      "ttft_ms": {
+        "min": 105,
+        "max": 356,
+        "count": 12,
+        "mean": 213.5,
+        "p50": 198.4,
+        "median": 198.4,
+        "p75": 210.6,
+        "p90": 214.9,
+        "p95": 333.7,
+        "p99": 333.7,
+        "p999": 333.7
+      },
+      "total_ms": {
+        "min": 7760,
+        "max": 8345,
+        "count": 12,
+        "mean": 8108.1,
+        "p50": 8186.6,
+        "median": 8186.6,
+        "p75": 8186.6,
+        "p90": 8186.6,
+        "p95": 8352,
+        "p99": 8352,
+        "p999": 8352
+      },
+      "tokens_per_second": {
+        "min": 14.9,
+        "max": 15.9,
+        "count": 12,
+        "mean": 15.2,
+        "p50": 15,
+        "median": 15,
+        "p75": 15.3,
+        "p90": 15.6,
+        "p95": 15.6,
+        "p99": 15.6,
+        "p999": 15.6
+      },
+      "vusers.session_length": {
+        "min": 24196.8,
+        "max": 24458.4,
+        "count": 4,
+        "mean": 24325.3,
+        "p50": 24107.7,
+        "median": 24107.7,
+        "p75": 24594.7,
+        "p90": 24594.7,
+        "p95": 24594.7,
+        "p99": 24594.7,
+        "p999": 24594.7
+      }
+    }
+  },
+  "intermediate": [
+    {
+      "period": "1797219190000",
+      "counters": {
+        "vusers.created_by_name.streaming chat": 4,
+        "vusers.created": 4,
+        "stream.codes.200": 4
+      },
+      "rates": {},
+      "firstCounterAt": 1797219193495,
+      "lastCounterAt": 1797219194282,
+      "firstMetricAt": 1797219193495,
+      "lastMetricAt": 1797219194282,
+      "summaries": {},
+      "histograms": {}
+    },
+    {
+      "period": "1797219200000",
+      "counters": {
+        "output_tokens": 600,
+        "stream.codes.200": 5
+      },
+      "rates": {},
+      "firstCounterAt": 1797219201288,
+      "firstHistogramAt": 1797219201288,
+      "lastCounterAt": 1797219209468,
+      "lastHistogramAt": 1797219209429,
+      "firstMetricAt": 1797219201288,
+      "lastMetricAt": 1797219209468,
+      "summaries": {
+        "ttft_ms": {
+          "min": 105,
+          "max": 356,
+          "count": 5,
+          "mean": 234.8,
+          "p50": 194.4,
+          "median": 194.4,
+          "p75": 333.7,
+          "p90": 333.7,
+          "p95": 333.7,
+          "p99": 333.7,
+          "p999": 333.7
+        },
+        "total_ms": {
+          "min": 7792,
+          "max": 8345,
+          "count": 5,
+          "mean": 8156.2,
+          "p50": 8186.6,
+          "median": 8186.6,
+          "p75": 8352,
+          "p90": 8352,
+          "p95": 8352,
+          "p99": 8352,
+          "p999": 8352
+        },
+        "tokens_per_second": {
+          "min": 15,
+          "max": 15.6,
+          "count": 5,
+          "mean": 15.2,
+          "p50": 15,
+          "median": 15,
+          "p75": 15,
+          "p90": 15,
+          "p95": 15,
+          "p99": 15,
+          "p999": 15
+        }
+      },
+      "histograms": {
+        "ttft_ms": {
+          "min": 105,
+          "max": 356,
+          "count": 5,
+          "mean": 234.8,
+          "p50": 194.4,
+          "median": 194.4,
+          "p75": 333.7,
+          "p90": 333.7,
+          "p95": 333.7,
+          "p99": 333.7,
+          "p999": 333.7
+        },
+        "total_ms": {
+          "min": 7792,
+          "max": 8345,
+          "count": 5,
+          "mean": 8156.2,
+          "p50": 8186.6,
+          "median": 8186.6,
+          "p75": 8352,
+          "p90": 8352,
+          "p95": 8352,
+          "p99": 8352,
+          "p999": 8352
+        },
+        "tokens_per_second": {
+          "min": 15,
+          "max": 15.6,
+          "count": 5,
+          "mean": 15.2,
+          "p50": 15,
+          "median": 15,
+          "p75": 15,
+          "p90": 15,
+          "p95": 15,
+          "p99": 15,
+          "p999": 15
+        }
+      }
+    },
+    {
+      "period": "1797219210000",
+      "counters": {
+        "output_tokens": 840,
+        "stream.codes.200": 3,
+        "vusers.failed": 0,
+        "vusers.completed": 4
+      },
+      "rates": {},
+      "firstCounterAt": 1797219210102,
+      "firstHistogramAt": 1797219210102,
+      "lastCounterAt": 1797219218470,
+      "lastHistogramAt": 1797219218470,
+      "firstMetricAt": 1797219210102,
+      "lastMetricAt": 1797219218470,
+      "summaries": {
+        "ttft_ms": {
+          "min": 165,
+          "max": 215,
+          "count": 7,
+          "mean": 198.3,
+          "p50": 202.4,
+          "median": 202.4,
+          "p75": 202.4,
+          "p90": 210.6,
+          "p95": 210.6,
+          "p99": 210.6,
+          "p999": 210.6
+        },
+        "total_ms": {
+          "min": 7760,
+          "max": 8262,
+          "count": 7,
+          "mean": 8073.7,
+          "p50": 8186.6,
+          "median": 8186.6,
+          "p75": 8186.6,
+          "p90": 8186.6,
+          "p95": 8186.6,
+          "p99": 8186.6,
+          "p999": 8186.6
+        },
+        "tokens_per_second": {
+          "min": 14.9,
+          "max": 15.9,
+          "count": 7,
+          "mean": 15.2,
+          "p50": 15,
+          "median": 15,
+          "p75": 15.3,
+          "p90": 15.6,
+          "p95": 15.6,
+          "p99": 15.6,
+          "p999": 15.6
+        },
+        "vusers.session_length": {
+          "min": 24196.8,
+          "max": 24458.4,
+          "count": 4,
+          "mean": 24325.3,
+          "p50": 24107.7,
+          "median": 24107.7,
+          "p75": 24594.7,
+          "p90": 24594.7,
+          "p95": 24594.7,
+          "p99": 24594.7,
+          "p999": 24594.7
+        }
+      },
+      "histograms": {
+        "ttft_ms": {
+          "min": 165,
+          "max": 215,
+          "count": 7,
+          "mean": 198.3,
+          "p50": 202.4,
+          "median": 202.4,
+          "p75": 202.4,
+          "p90": 210.6,
+          "p95": 210.6,
+          "p99": 210.6,
+          "p999": 210.6
+        },
+        "total_ms": {
+          "min": 7760,
+          "max": 8262,
+          "count": 7,
+          "mean": 8073.7,
+          "p50": 8186.6,
+          "median": 8186.6,
+          "p75": 8186.6,
+          "p90": 8186.6,
+          "p95": 8186.6,
+          "p99": 8186.6,
+          "p999": 8186.6
+        },
+        "tokens_per_second": {
+          "min": 14.9,
+          "max": 15.9,
+          "count": 7,
+          "mean": 15.2,
+          "p50": 15,
+          "median": 15,
+          "p75": 15.3,
+          "p90": 15.6,
+          "p95": 15.6,
+          "p99": 15.6,
+          "p999": 15.6
+        },
+        "vusers.session_length": {
+          "min": 24196.8,
+          "max": 24458.4,
+          "count": 4,
+          "mean": 24325.3,
+          "p50": 24107.7,
+          "median": 24107.7,
+          "p75": 24594.7,
+          "p90": 24594.7,
+          "p95": 24594.7,
+          "p99": 24594.7,
+          "p999": 24594.7
+        }
+      }
+    }
+  ]
+}

@@ -83,7 +83,8 @@
 - [x] Search: OpenSearch, always filtered to the signed-in user
 - [x] Safety: no secret in the prompt by default; normalized filter with streaming hold-back
 - [x] Observability: Prometheus + Grafana dashboard (TTFT, tok/s, slots, queue, 429s); CloudWatch EMF for AWS
-- [x] Tests: 84 pytest tests, Artillery load tests, 8 Break scenarios with before/after evidence
+- [x] Windows support: `make.ps1`, a PowerShell port of every Makefile target
+- [x] Tests: 85 pytest tests, Artillery load tests, 8 Break scenarios with before/after evidence
 - [ ] AWS deployment (CDK): designed, waiting for sign-off
 
 ---
@@ -125,13 +126,15 @@
 - **Origin check only on UI paths** (`/api`, `/auth`), so TAs can hit the ALB directly.
 - **AWS simulation ("poison pill"):** see section 5.
 
+**Step 8: Windows testing (teammate).** A Windows port of the Makefile (`make.ps1`) and a full run on a second machine. It found a real bug: the simulated stream cut was picked between 1 and `max_tokens`, so answers that ended early were never cut, and the real interrupt rate was about half the configured one (30% asked, 15% measured). The flaky test that exposed it passed only 4 of 12 runs. Now an answer that ends before its cut point is cut at its end, and a test checks short answers. A `.gitattributes` file keeps Windows commits from rewriting every line ending (and keeps shell scripts LF, which the containers need).
+
 ---
 
 ## 5. Test results
 
 Measured on an Apple M4 laptop, Docker (arm64), **CPU only, 4 threads**. These numbers are higher than Fargate's: the course notebook measured 19–33 aggregate tok/s there.
 
-**Unit and integration tests:** `make test` passes **84/84** in about 55 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
+**Unit and integration tests:** `make test` passes **85/85** in about 55 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
 
 **Capacity:**
 
@@ -157,6 +160,19 @@ Up to 4 users, TTFT stays under 0.6 s. Beyond that, the wait is visible queueing
 **Course Artillery files:**
 - **Containment:** 12/12 OK, p99 4.9 s.
 - **Collapse:** 30/30 OK, p99 8.9 s.
+
+**Second machine: Windows (teammate, `make.ps1`, files in [results/windows/](results/windows/)).** The same stack on a slower Windows PC:
+
+| Metric | Windows PC | M4 laptop |
+|---|---|---|
+| single request tok/s | 33.8 | 46.6 |
+| aggregate tok/s (4 at once) | 60.2 | 111 |
+| max sustainable rate | 0.30 req/s | 0.56 req/s |
+| containment | 12/12 OK, p99 6.4 s | 12/12 OK, p99 4.9 s |
+| collapse | 21 × 200, 9 × 429, 0 × 5xx, p99 24.1 s | 30/30 OK, p99 8.9 s |
+| Break A (1 slot) | 11 × 200, 19 × 429, 0 × 5xx, p99 16.2 s | 16 × 200, 14 × 429, 0 × 5xx, p99 14 s |
+
+On the slower machine the course collapse rate (0.5 req/s) really is above capacity, and the gateway sheds the excess with 429s instead of failing.
 
 **AWS simulation ("poison pill", `make up-aws-sim`).** The numbers above come from a laptop about 3× faster than Fargate, so the timeouts were never tested at Fargate speed. Capping llama-server's CPU reproduces the course's Fargate measurements ([results/sim-cpu-sweep.md](results/sim-cpu-sweep.md)):
 
@@ -199,6 +215,8 @@ The `—` cells are scenarios that only the clone was tested on.
 
 Apple Silicon and x86 both work. On x86, set `LLAMA_PLATFORM=linux/amd64 PY_PLATFORM=linux/amd64`.
 
+**On Windows** (PowerShell 5.1, no `make` needed), every target has the same name: `.\make.ps1 up`, `.\make.ps1 test`, `.\make.ps1 up-aws-sim SIM_INTERRUPT_RATE=0.05`. Its results go to `results\windows\`. If scripts are blocked: `powershell -ExecutionPolicy Bypass -File .\make.ps1 <target>`. `bench` and `scripts/run_evidence.sh` need WSL.
+
 **Start it:**
 
 ```bash
@@ -216,7 +234,7 @@ open http://localhost:8080   # sign in with any name
 **Test it:**
 
 ```bash
-make venv && make test                      # 84 tests, no Docker needed
+make venv && make test                      # 85 tests, no Docker needed
 make capacity                               # tok/s, max rate, Artillery settings for the TAs
 make loadtest                               # course containment + collapse, TTFT ramp
 make break-A                                # also break-B, -C, -D, -H, -I, -J, -K

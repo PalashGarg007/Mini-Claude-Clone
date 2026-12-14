@@ -150,7 +150,10 @@ class LlmClient:
         sim = self.sim
         if sim.unavailable_rate and sim.rng.random() < sim.unavailable_rate:
             raise LlmError("loading", "simulated: task still loading (SIM_UNAVAILABLE_RATE)")
-        cut_after = (sim.rng.randint(1, max(1, max_tokens)) if sim.interrupt_rate
+        # cut after 1..max_tokens-1 tokens, so the cut lands before the last token (fix from
+        # the windows branch); answers that end early are cut at their end (below), so the
+        # real interrupt rate equals SIM_INTERRUPT_RATE whatever the answer length
+        cut_after = (sim.rng.randint(1, max(1, max_tokens - 1)) if sim.interrupt_rate
                      and sim.rng.random() < sim.interrupt_rate else None)
         sent = 0
         try:
@@ -211,6 +214,10 @@ class LlmClient:
                         yield Delta(delta["content"])
                     if choice.get("finish_reason"):
                         finish_reason = choice["finish_reason"]
+            if cut_after is not None:
+                # the answer ended before the chosen cut point: drop the connection at the
+                # end instead, like a task killed just before it finished
+                raise LlmError("interrupted", "simulated: stream cut at the end (SIM_INTERRUPT_RATE)")
         except httpx.ConnectError as exc:
             raise LlmError("unreachable", type(exc).__name__)
         except httpx.ConnectTimeout as exc:

@@ -141,12 +141,24 @@ def test_sim_unavailable_is_a_503(gateway_factory):
 
 def test_sim_interrupt_cuts_the_stream_and_is_retryable(gateway_factory):
     gw = gateway_factory(SIM_INTERRUPT_RATE="1")
-    fake_llama.FAKE["tokens"] = ["t "] * 20
+    fake_llama.FAKE["tokens"] = ["t "] * 60   # >= max_tokens (50), so the stream is always long enough to cut
     with httpx.Client(base_url=gw.url, timeout=20) as c:
         with c.stream("POST", "/v1/chat", json=v1_body(stream=True), headers=KEY) as r:
             events = parse_sse(r.iter_lines())
     errors = [e for e in events if e["type"] == "error"]
     assert errors and errors[0]["kind"] == "interrupted" and errors[0]["retryable"] is True
+    assert sum(e["type"] == "delta" for e in events) < 50                   # cut before the last token
+
+
+def test_sim_interrupt_rate_holds_for_short_answers(gateway_factory):
+    """Real answers often stop long before max_tokens. With SIM_INTERRUPT_RATE=1 every one
+    must still be cut (the windows-branch bug: a cut point past the answer's end never fired,
+    so the real rate was far below the configured one)."""
+    gw = gateway_factory(SIM_INTERRUPT_RATE="1")
+    fake_llama.FAKE["tokens"] = ["Hi", "!"]                                  # 2 tokens, max_tokens 50
+    with httpx.Client(base_url=gw.url, timeout=20) as c:
+        codes = [c.post("/v1/chat", json=v1_body(), headers=KEY).status_code for _ in range(10)]
+    assert codes == [502] * 10
 
 
 def test_sim_delays_slow_the_answer(gateway_factory):

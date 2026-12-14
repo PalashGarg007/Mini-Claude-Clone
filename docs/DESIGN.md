@@ -217,7 +217,7 @@ Why these keys:
 
 ## Testing
 
-`make test` runs 84 tests in about 55 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
+`make test` runs 85 tests in about 55 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
 
 | Suite | Covers |
 |---|---|
@@ -394,5 +394,7 @@ infra/local/                    Prometheus, Grafana dashboard, ALB-like idle-tim
 load-test/                      course containment + collapse (with x-api-key), TTFT ramp + processor.js
 scripts/                        measure_throughput, break_scenarios (course), break_local (H-K), llm_auth (key/OAuth),
                                  run_evidence.sh, summarize_artillery, seed (S3 upload)
-tests/                          fake_llama + 84 tests
+tests/                          fake_llama + 85 tests
+make.ps1                        Windows PowerShell port of the Makefile (results go to results/windows/)
+results/                        evidence from the M4 laptop; results/windows/ from the teammate's Windows PC
 ```
