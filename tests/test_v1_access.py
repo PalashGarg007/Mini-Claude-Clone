@@ -141,7 +141,7 @@ def test_sim_unavailable_is_a_503(gateway_factory):
 
 def test_sim_interrupt_cuts_the_stream_and_is_retryable(gateway_factory):
     gw = gateway_factory(SIM_INTERRUPT_RATE="1")
-    fake_llama.FAKE["tokens"] = ["t "] * 20
+    fake_llama.FAKE["tokens"] = ["t "] * 60   # >= max_tokens (50), so the stream is always long enough to cut
     with httpx.Client(base_url=gw.url, timeout=20) as c:
         with c.stream("POST", "/v1/chat", json=v1_body(stream=True), headers=KEY) as r:
             events = parse_sse(r.iter_lines())

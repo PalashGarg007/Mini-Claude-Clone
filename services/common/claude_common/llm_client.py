@@ -150,7 +150,8 @@ class LlmClient:
         sim = self.sim
         if sim.unavailable_rate and sim.rng.random() < sim.unavailable_rate:
             raise LlmError("loading", "simulated: task still loading (SIM_UNAVAILABLE_RATE)")
-        cut_after = (sim.rng.randint(1, max(1, max_tokens)) if sim.interrupt_rate
+        # cut after 1..max_tokens-1 tokens, so the cut always lands before the last token
+        cut_after = (sim.rng.randint(1, max(1, max_tokens - 1)) if sim.interrupt_rate
                      and sim.rng.random() < sim.interrupt_rate else None)
         sent = 0
         try:
