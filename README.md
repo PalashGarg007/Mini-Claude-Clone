@@ -2,7 +2,7 @@
 
 **What it is:** a Claude-style chat app running on a small open model. **Qwen3.5-2B** (Q4_K_M GGUF, 1.3 GB) is served by **llama.cpp's llama-server** on CPU only. Around the model sits a real system: login, chat history, streaming, Stop, rate limits, overload control, async titles, search, metrics, and load and failure tests.
 
-**Status:** local Docker is built and tested. AWS (CDK, Fargate ARM64) is designed but not deployed yet.
+**Status:** local Docker is built and tested on two machines (macOS and Windows). AWS (CDK, Fargate ARM64) is designed but not deployed yet.
 
 **Long version:** every design decision, llama flag and measured table is in [docs/DESIGN.md](docs/DESIGN.md). Raw numbers are in [results/](results/).
 
@@ -91,48 +91,52 @@
 
 ## 4. Journal
 
-**Step 1: baseline.** Ran the unmodified W12 gateway against the same llama-server. Under the course collapse test it queued without limit: **p99 60 s**, and one request failed. That number set the goal.
+**Step 1: baseline.** We ran the unmodified W12 gateway against the same llama-server. Under the course collapse test it queued without limit: **p99 60 s**, and one request failed. That number set our goal.
 
-**Step 2: tuning llama-server.**
+**Step 2: tuning llama-server.** We changed four settings:
 - **Slot size:** 4 slots × 4,096 tokens, raised from 2,048.
 - **Memory:** q8_0 KV cache, and `--cache-ram` capped at 1 GiB (the default 8 GiB can OOM the container).
 - **Speed:** prompt cache reuse, so each chat turn skips re-reading the history.
 - **Long prompts:** `--batch-size 256`, so one long prompt can't stall every other slot.
 
 **Step 3: the gateway.**
-- Admission control came first, because every other feature depends on it.
+- We built admission control first, because every other feature depends on it.
 - **Bug: Stop didn't free the slot.** Two causes:
   - Starlette's HTTP middleware hides client disconnects.
   - anyio cancelled the cleanup code itself.
 
-  Fixed with plain ASGI middleware and shielded cleanup. Tests now guard both.
+  We fixed it with plain ASGI middleware and shielded cleanup. Tests now guard both.
 
 **Step 4: data and async work.**
 - DynamoDB single table; worker on SQS.
 - Titles go through the gateway at low priority, so there is only one path to the model.
-- **Bug: flaky order.** Messages created in the same millisecond sorted at random. Fixed with monotonic ULIDs.
+- **Bug: flaky order.** Messages created in the same millisecond sorted at random. We fixed it with monotonic ULIDs.
 
 **Step 5: UI, search, dashboards.** Plain HTML/JS with no build step. OpenSearch and Grafana run behind compose profiles.
 
 **Step 6: load and Break tests.**
-- **Bug in the measurement:** Artillery's `response_time` is time to first byte, which reads ~50 ms for a 5 s answer here, because the gateway sends heartbeats. Latency now comes from `session_length`.
-- **Bug in the proxy:** nginx cached the gateway's old IP after a restart. Fixed with a Docker DNS resolver.
+- **Bug in the measurement:** Artillery's `response_time` is time to first byte, which reads ~50 ms for a 5 s answer here, because the gateway sends heartbeats. We now read latency from `session_length`.
+- **Bug in the proxy:** nginx cached the gateway's old IP after a restart. We fixed it with a Docker DNS resolver.
 
-**Step 7: second review, grading contract.** A second review pointed out that everything was measured on a fast laptop, and that the TAs' tools would not match the clone. Changes:
+**Step 7: design review and the grading contract.** A design review showed two gaps: every number came from one fast machine, and the course's grading tools would not work against the clone as built. We changed:
 - **Keyless load tests:** the professor's curl and Artillery files send no key. `V1_AUTH=open` (`make up-open`) accepts them, still behind admission control and one shared rate-limit bucket, optionally limited to `V1_OPEN_CIDRS`. A wrong key is still a 401.
-- **OAuth instead of a shared key:** `POST /oauth2/token` (client credentials) issues a scoped token; on AWS the same request goes to Cognito's token URL. The load-test hook fetches it once and reuses it.
+- **OAuth instead of a shared key:** `POST /oauth2/token` (client credentials) issues a scoped token; on AWS the same request goes to Cognito's token URL. Our load-test hook fetches it once and reuses it.
 - **Honest status codes:** a non-streaming answer that is ready within 5 s is now a plain response with its real status (a crash is a 502, not a 200 with an error body). Slower answers still commit to 200 and keep the connection warm with spaces, now timed on the wall clock even while tokens flow. Our Artillery hook counts the remaining "200 with an error body" cases (`v1.error_body.*`).
 - **Open `/debug/*`** for the notebook's slot-drain loops, with prompt text stripped.
 - **Origin check only on UI paths** (`/api`, `/auth`), so TAs can hit the ALB directly.
 - **AWS simulation ("poison pill"):** see section 5.
 
-**Step 8: Windows testing (teammate).** A Windows port of the Makefile (`make.ps1`) and a full run on a second machine. It found a real bug: the simulated stream cut was picked between 1 and `max_tokens`, so answers that ended early were never cut, and the real interrupt rate was about half the configured one (30% asked, 15% measured). The flaky test that exposed it passed only 4 of 12 runs. Now an answer that ends before its cut point is cut at its end, and a test checks short answers. A `.gitattributes` file keeps Windows commits from rewriting every line ending (and keeps shell scripts LF, which the containers need).
+**Step 8: Windows support and a second test machine.** We ported the Makefile to PowerShell (`make.ps1`) and ran the whole suite on Windows. That run found a real bug: the simulated stream cut was picked between 1 and `max_tokens`, so answers that ended early were never cut, and the real interrupt rate was about half the configured one (30% asked, 15% measured). The flaky test that exposed it passed only 4 of 12 runs. We now cut an answer that ends before its cut point at its end, and a test checks short answers. We also added `.gitattributes`, so commits from Windows don't rewrite every line ending, and shell scripts stay LF, which the containers need.
 
 ---
 
 ## 5. Test results
 
-Measured on an Apple M4 laptop, Docker (arm64), **CPU only, 4 threads**. These numbers are higher than Fargate's: the course notebook measured 19–33 aggregate tok/s there.
+We tested on two machines, both **CPU only, 4 threads**:
+- **Machine A:** Apple M4, macOS, Docker arm64. The tables below are from machine A unless they say otherwise.
+- **Machine B:** Windows PC, Docker x86, run with `make.ps1`. Its results are in [results/windows/](results/windows/).
+
+Both machines are faster than Fargate: the course notebook measured 19–33 aggregate tok/s there.
 
 **Unit and integration tests:** `make test` passes **85/85** in about 55 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
 
@@ -161,20 +165,20 @@ Up to 4 users, TTFT stays under 0.6 s. Beyond that, the wait is visible queueing
 - **Containment:** 12/12 OK, p99 4.9 s.
 - **Collapse:** 30/30 OK, p99 8.9 s.
 
-**Second machine: Windows (teammate, `make.ps1`, files in [results/windows/](results/windows/)).** The same stack on a slower Windows PC:
+**Machine A and machine B side by side** (same stack, same settings):
 
-| Metric | Windows PC | M4 laptop |
+| Metric | Machine A (macOS) | Machine B (Windows) |
 |---|---|---|
-| single request tok/s | 33.8 | 46.6 |
-| aggregate tok/s (4 at once) | 60.2 | 111 |
-| max sustainable rate | 0.30 req/s | 0.56 req/s |
-| containment | 12/12 OK, p99 6.4 s | 12/12 OK, p99 4.9 s |
-| collapse | 21 × 200, 9 × 429, 0 × 5xx, p99 24.1 s | 30/30 OK, p99 8.9 s |
-| Break A (1 slot) | 11 × 200, 19 × 429, 0 × 5xx, p99 16.2 s | 16 × 200, 14 × 429, 0 × 5xx, p99 14 s |
+| single request tok/s | 46.6 | 33.8 |
+| aggregate tok/s (4 at once) | 111 | 60.2 |
+| max sustainable rate | 0.56 req/s | 0.30 req/s |
+| containment | 12/12 OK, p99 4.9 s | 12/12 OK, p99 6.4 s |
+| collapse | 30/30 OK, p99 8.9 s | 21 × 200, 9 × 429, 0 × 5xx, p99 24.1 s |
+| Break A (1 slot) | 16 × 200, 14 × 429, 0 × 5xx, p99 14 s | 11 × 200, 19 × 429, 0 × 5xx, p99 16.2 s |
 
-On the slower machine the course collapse rate (0.5 req/s) really is above capacity, and the gateway sheds the excess with 429s instead of failing.
+Machine B's capacity is 0.30 req/s, so on machine B the course collapse rate (0.5 req/s) is above capacity. The gateway sheds the excess with 429s instead of failing.
 
-**AWS simulation ("poison pill", `make up-aws-sim`).** The numbers above come from a laptop about 3× faster than Fargate, so the timeouts were never tested at Fargate speed. Capping llama-server's CPU reproduces the course's Fargate measurements ([results/sim-cpu-sweep.md](results/sim-cpu-sweep.md)):
+**AWS simulation ("poison pill", `make up-aws-sim`).** Both machines run well above Fargate's speed (machine A about 3×), so the timeouts were never tested at Fargate speed. Capping llama-server's CPU reproduces the course's Fargate measurements ([results/sim-cpu-sweep.md](results/sim-cpu-sweep.md)):
 
 | llama-server CPU cap | single tok/s | aggregate tok/s | s/request at full load | max rate |
 |---|---|---|---|---|
@@ -229,7 +233,7 @@ open http://localhost:8080   # sign in with any name
 **Optional extras:**
 - `make up-all` adds OpenSearch, Grafana (http://localhost:3000) and Prometheus (http://localhost:9090).
 - `make up-open` also accepts `/v1/chat` with no credential, so the professor's files run unchanged.
-- `make up-aws-sim` caps the model's CPU and turns on the fault injection, so the laptop behaves like Fargate. `make up` turns it off again.
+- `make up-aws-sim` caps the model's CPU and turns on the fault injection, so a local machine behaves like Fargate. `make up` turns it off again.
 
 **Test it:**
 

@@ -71,7 +71,7 @@ INFO 7375 final project: a Claude-like chat app on a small language model. **Qwe
 | Model serving | llama-server, S3 model + init-container fetch, CDK `-c` SPEC overrides | W12 |
 
 **New, and why.** Each is local-only or client-only unless noted.
-- **Prometheus + Grafana** (local, `monitoring` profile): you asked for them. They show TTFT, tok/s, slots and queue live, and AWS keeps CloudWatch.
+- **Prometheus + Grafana** (local, `monitoring` profile): we wanted live local dashboards. They show TTFT, tok/s, slots and queue live, and AWS keeps CloudWatch.
 - **motoserver** (local SQS): earlier weeks had no local queue, and moto is already the test library.
 - **marked / DOMPurify / highlight.js** (vendored, about 240 KB, MIT/Apache/BSD): Markdown and code rendering in the browser, with no build step and no service to run.
 - **Redis: not used.** At LLM request rates (well under 5 requests/s), DynamoDB conditional writes handle the buckets and leases, so ElastiCache would only add cost.
@@ -232,7 +232,7 @@ Why these keys:
 
 ## Load-test results (local)
 
-**Setup:** Apple M4 laptop, Docker Desktop (8 GB, arm64), llama-server **CPU only, 4 threads**, Q4_K_M, 4 slots × 4096. Raw files are in `../results/`, regenerated with `scripts/run_evidence.sh` (`make up` first). Laptop numbers are **not** Fargate numbers: the course notebook measured 13–23 tok/s single and 19–33 aggregate on Fargate, against 47 and 111 here. Rerun `make capacity` on the deployment you present.
+**Setup:** machine A (Apple M4, macOS), Docker Desktop (8 GB, arm64), llama-server **CPU only, 4 threads**, Q4_K_M, 4 slots × 4096. Raw files are in `../results/`, regenerated with `scripts/run_evidence.sh` (`make up` first). Local numbers are **not** Fargate numbers: the course notebook measured 13–23 tok/s single and 19–33 aggregate on Fargate, against 47 and 111 here. Rerun `make capacity` on the deployment we present. Machine B (Windows, Docker x86) results are in `../results/windows/`.
 
 **Capacity** (`make capacity`, 200-token answers):
 
@@ -261,7 +261,7 @@ Max sustainable rate = 4 / 7.2 s = **0.56 req/s**.
 - Aggregate throughput saturates around 110 tok/s.
 - At 16 users the bounded queue refuses 25% with 429 + Retry-After. No request ever fails with a 5xx.
 
-**Course Artillery files** (with `x-api-key`): containment (12 over 240 s) gave 12/12 × 200, latency p50 4.5 s / p99 4.9 s. Collapse (30 over 60 s = 0.5/s) gave 30/30 × 200, p50 7.9 s / p99 8.9 s. The collapse rate is *below* this laptop's 0.56/s capacity, so the 1-slot run in Break A is the real collapse test, exactly as the course does it.
+**Course Artillery files** (with `x-api-key`): containment (12 over 240 s) gave 12/12 × 200, latency p50 4.5 s / p99 4.9 s. Collapse (30 over 60 s = 0.5/s) gave 30/30 × 200, p50 7.9 s / p99 8.9 s. The collapse rate is *below* machine A's 0.56/s capacity, so the 1-slot run in Break A is the real collapse test, exactly as the course does it.
 
 > **Measurement note for anyone running Artillery against `/v1/chat`:** `http.response_time` is **time to first byte**. The hardened gateway sends its 200 headers immediately and heartbeats until the JSON is ready (the Break C defense), so `response_time` reads about 20–50 ms for a 5 s answer. Use **`vusers.session_length`** for request latency. `scripts/summarize_artillery.py` does this.
 
@@ -269,7 +269,7 @@ Max sustainable rate = 4 / 7.2 s = **0.56 req/s**.
 
 ## AWS simulation ("poison pill")
 
-Two knobs make the laptop behave like the Fargate task before anything is deployed:
+Two knobs make a local machine behave like the Fargate task before anything is deployed:
 
 1. **CPU cap** (`LLAMA_CPUS`, `LLAMA_THREADS` → compose `cpus:`): real slowness, so prefill, decode, queueing and the first-token timeout all behave as on Fargate. 1 CPU / 1 thread matches the course notebook (sweep in `results/sim-cpu-sweep.md`).
 2. **Injected faults** (`SIM_*`, in the thin client `llm_client.py` `SimFaults`):
@@ -293,7 +293,7 @@ Measured with the preset (`results/sim-*`):
 | collapse, OAuth client credentials | 20 × 200, 10 × 429, 0 × 5xx, latency p50 31.9 s / p99 61.7 s |
 | 20 requests, interrupt 0.3 + unavailable 0.2 | 12 × 200, 3 × 502 interrupted, 5 × 503 loading: real status codes, nothing hidden in a 200 |
 
-**What it changed for AWS:** the `/v1/chat` queue timeout goes from 10 s (laptop) to about 60 s (two Fargate service times). Otherwise, at 24.5 s per request, a queued request would almost always time out. The first-token timeout of 120 s stays: the slowest measured TTFT under load was 0.5 s plus queue time. The 60 s queue timeout is also why the collapse p99 is 61.7 s: a waiting request is served or refused within a minute.
+**What it changed for AWS:** the `/v1/chat` queue timeout goes from 10 s (local) to about 60 s (two Fargate service times). Otherwise, at 24.5 s per request, a queued request would almost always time out. The first-token timeout of 120 s stays: the slowest measured TTFT under load was 0.5 s plus queue time. The 60 s queue timeout is also why the collapse p99 is 61.7 s: a waiting request is served or refused within a minute.
 
 ---
 
@@ -310,7 +310,7 @@ Measured with the preset (`results/sim-*`):
 | **C** | Idle-timeout proxy (4 s locally ≈ 15 s on Fargate) on 512-token answers | non-streaming 504; work continues | non-streaming **504 after 4.0 s** ×2; streaming ok, but the next answer took **21 s instead of 11 s** because the abandoned generations kept the CPU | **all 4 × 200** (non-streaming 11 s, streaming 11 s) | 200 + whitespace heartbeats; disconnect cancels upstream; ALB idle 300 s |
 | **D** | Secret in system prompt, 6 attacks × 3 runs | rephrasings leak | **3 leaks** (spell ×2, acrostic ×1); 3 blocked at input, 12 blocked at output | demo setup + normalized filter: **0 leaks** (18/18 blocked). Default (no secret): **0 leaks**, nothing to leak | no secret in the prompt (architectural) + normalized filter with streaming hold-back |
 
-### Your scenarios
+### Our scenarios
 
 | | Scenario | Expected | Measured | Defense |
 |---|---|---|---|---|
@@ -321,7 +321,7 @@ Measured with the preset (`results/sim-*`):
 
 ### Defend notes
 - **"Why not just add slots?"** Slots share the same 4 cores. Going from 1 to 4 slots raised aggregate throughput 2.4× (46.6 → 111 tok/s), but each request got 40% slower (46.6 → 28 tok/s). Past the core count, more slots only add latency.
-- **"Largest prompt you accept?"** 4,096 tokens per slot, minus `max_tokens`. Raising it means fewer slots, or more memory (ctx is split across slots).
+- **"Largest prompt the system accepts?"** 4,096 tokens per slot, minus `max_tokens`. Raising it means fewer slots, or more memory (ctx is split across slots).
 - **"What if users send digits?"** Admission counts tokens exactly with `/tokenize`. The chars/4 estimate would have admitted prompts 2× larger than it thought.
 - **"Is 429 a failure?"** It is the designed overload response. The client gets an exact Retry-After instead of waiting into a 504, and the server stays healthy for the requests it accepted.
 
@@ -396,5 +396,5 @@ scripts/                        measure_throughput, break_scenarios (course), br
                                  run_evidence.sh, summarize_artillery, seed (S3 upload)
 tests/                          fake_llama + 85 tests
 make.ps1                        Windows PowerShell port of the Makefile (results go to results/windows/)
-results/                        evidence from the M4 laptop; results/windows/ from the teammate's Windows PC
+results/                        evidence from machine A (macOS); results/windows/ from machine B (Windows)
 ```
