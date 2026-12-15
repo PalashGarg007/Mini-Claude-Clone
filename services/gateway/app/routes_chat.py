@@ -34,7 +34,8 @@ from claude_common.llm_client import LlmError
 from claude_common.ratelimit import per_minute
 
 from .core import HEARTBEAT, GenRequest, Stats, Stopped, generate, with_heartbeat
-from .guards import check_quota, quota_view, record, refund_output, rejected, take_limits, too_many
+from .guards import (check_quota, quota_view, record, refund_cached_input, refund_output, rejected, take_limits,
+                     too_many)
 from .routes_knowledge import retrieve
 from .routes_projects import own_project, system_for
 from .state import current_user, get_state, log
@@ -497,6 +498,7 @@ async def _finalize(st, sub, chat_id, body, gr, stats, assistant_id, parts, stat
         else:
             await st.store.abort_idempotent(chat_id, body.client_msg_id)   # nothing generated: allow a retry
         await refund_output(st, sub, gr.max_tokens, stats.output_tokens)
+        await refund_cached_input(st, sub, min(stats.cached_tokens, gr.prompt_tokens))
         if st.s.quota_enabled and (stats.output_tokens or text):
             await st.store.add_usage(sub, stats.output_tokens, stats.prompt_tokens, 1, st.s.quota_window_h * 3600)
         ids = [i for i in (user_msg.get("message_id"), message and message["message_id"]) if i]

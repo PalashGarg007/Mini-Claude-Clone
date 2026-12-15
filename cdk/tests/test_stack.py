@@ -164,11 +164,11 @@ def test_model_bucket_falls_back_to_the_environment(monkeypatch):
     assert env_of(containers(t)["model_fetcher"])["MODEL_BUCKET"] == "env-models"
 
 
-def test_model_bucket_is_required_and_read_only_on_the_key(monkeypatch):
+def test_model_bucket_defaults_to_the_models_stack_and_is_read_only_on_the_key(monkeypatch):
     monkeypatch.delenv("MODEL_BUCKET", raising=False)
-    with pytest.raises(ValueError, match="model_bucket"):
-        Template.from_stack(ClaudeCloneStack(cdk.App(), "NoBucket",
+    t = Template.from_stack(ClaudeCloneStack(cdk.App(), "NoBucket",
                                              env=cdk.Environment(account="111111111111", region="us-east-1")))
+    assert env_of(containers(t)["model_fetcher"])["MODEL_BUCKET"] == "mini-claude-models-111111111111-us-east-1"
     model_statements = [st for pol in synth().find_resources("AWS::IAM::Policy").values()
                         for st in pol["Properties"]["PolicyDocument"]["Statement"] if "example-models" in json.dumps(st)]
     assert model_statements and "example-models/models/Qwen3.5-2B-Q4_K_M.gguf" in json.dumps(model_statements)
@@ -278,3 +278,23 @@ def test_optional_small_background_model():
     small_td = [td["Properties"] for td in t.find_resources("AWS::ECS::TaskDefinition").values()
                 if td["Properties"]["ContainerDefinitions"][0]["Name"] == "small_model_fetcher"][0]
     assert (small_td["Cpu"], small_td["Memory"]) == ("1024", "2048")
+
+
+def test_models_stack_keeps_the_bucket():
+    from models_stack import ModelBucketStack
+    t = Template.from_stack(ModelBucketStack(cdk.App(), "Models",
+                                             env=cdk.Environment(account="111111111111", region="us-east-1")))
+    bucket = next(iter(t.find_resources("AWS::S3::Bucket").values()))
+    assert bucket["DeletionPolicy"] == "Retain" and bucket["UpdateReplacePolicy"] == "Retain"
+    p = bucket["Properties"]
+    assert p["BucketName"] == "mini-claude-models-111111111111-us-east-1"
+    assert p["VersioningConfiguration"] == {"Status": "Enabled"}
+    assert p["PublicAccessBlockConfiguration"]["BlockPublicAcls"] is True
+
+
+def test_aws_tuned_limits_and_overrides(t):
+    gw = env_of(containers(t)["gateway"])
+    assert (gw["LIMIT_OTPM"], gw["LIMIT_RPM"], gw["LIMIT_ITPM"], gw["QUEUE_TIMEOUT_S"], gw["KNOWLEDGE_MAX_TOKENS"]) == \
+        ("3000", "10", "8000", "40", "500")
+    over = env_of(containers(synth(gateway_env=json.dumps({"LIMIT_OTPM": "5000"})))["gateway"])
+    assert over["LIMIT_OTPM"] == "5000" and over["LIMIT_RPM"] == "10"          # -c gateway_env wins

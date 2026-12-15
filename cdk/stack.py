@@ -38,6 +38,7 @@ from aws_cdk import aws_servicediscovery as sd
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
+import models_stack
 import task_env
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,10 +57,10 @@ class ClaudeCloneStack(Stack):
                for k, v in task_env.DEFAULTS.items()}
         self.ctx = ctx
         n = lambda k: int(ctx[k])  # noqa: E731
-        # course scripts (break_scenarios.py deploy) pass only their own -c keys: fall back to .env's MODEL_BUCKET
-        ctx["model_bucket"] = ctx["model_bucket"] or os.environ.get("MODEL_BUCKET", "")
-        if not ctx["model_bucket"]:
-            raise ValueError("set -c model_bucket=<bucket that holds the GGUF> or MODEL_BUCKET (see `make seed`)")
+        # -c model_bucket, else .env's MODEL_BUCKET (the course scripts pass only their own -c keys),
+        # else the bucket of the Week12ClaudeCloneModels stack (`make aws-bucket`), found by its fixed name
+        ctx["model_bucket"] = (ctx["model_bucket"] or os.environ.get("MODEL_BUCKET", "")
+                               or models_stack.bucket_name(self.account, self.region))
         arm = ctx["inference_arch"] == "arm64"
         py_platform = "linux/arm64"                          # gateway, worker, fetcher: always Graviton
         Tags.of(self).add("class", "info7375")

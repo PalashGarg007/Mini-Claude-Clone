@@ -228,14 +228,19 @@ def ui_checks(h, web, alb, auth, word, cfg):
     # Stop: close the stream after the first token; llama must free the slot (client abort through the proxies)
     stop_chat = h.post(api + "/chats", json={}, headers=auth).json()
     with h.stream("POST", "{}/chats/{}/messages".format(api, stop_chat["chat_id"]), headers=auth,
-                  json={"content": "Count from 1 to 400, one number per line.", "max_tokens": 900,
+                  json={"content": "Write a detailed 1,500-word essay about the history of the printing press.",
+                        "max_tokens": 900,
                         "client_msg_id": "smoke-" + secrets.token_hex(6)}) as r:
         for line in r.iter_lines():
             if line.startswith("data: ") and json.loads(line[6:])["type"] == "delta":
                 break
     t0 = time.time()
-    freed = poll(lambda: not any(s.get("is_processing") for s in h.get(alb + "/debug/slots").json()), 30, 1)
-    check("closing the stream frees the llama slot", bool(freed), "{:.1f} s".format(time.time() - t0))
+    time.sleep(2)
+    going = any(s.get("is_processing") for s in h.get(alb + "/debug/slots").json())
+    freed = poll(lambda: not any(s.get("is_processing") for s in h.get(alb + "/debug/slots").json()), 40, 1)
+    # the chat UI keeps an abandoned answer for the resume window (10 s), then frees the slot
+    check("closing the stream frees the llama slot (after the resume window)", bool(freed) and going,
+          "{:.1f} s; still generating at 2 s: {}".format(time.time() - t0, going))
 
     codes = [h.delete("{}/projects/{}".format(api, project["project_id"]), headers=auth).status_code,
              h.delete("{}/chats/{}".format(api, chat["chat_id"]), headers=auth).status_code,

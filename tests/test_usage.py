@@ -85,3 +85,21 @@ def test_nonsense_limits_stop_the_gateway_at_startup(monkeypatch):
     monkeypatch.setenv("LIMIT_OTPM", "100")
     with pytest.raises(RuntimeError, match="LIMIT_OTPM"):
         check_limits(Settings())
+
+
+def test_cached_prompt_tokens_are_refunded_from_the_input_limit(gateway_factory):
+    """Tokens llama already had cached cost no prefill (AWS: prefill is the bottleneck, ~80 tok/s)."""
+    import fake_llama
+    gw = gateway_factory(LIMIT_ITPM=600)                     # 10 tokens/s refill: slow enough to measure
+    with httpx.Client(base_url=gw.url, timeout=20) as c:
+        h = login(c, "cache-refund")
+        chat = c.post("/api/chats", json={}, headers=h).json()
+        fake_llama.FAKE["cached_tokens"] = 0
+        _send(c, h, chat["chat_id"], "x" * 600)
+        uncached = {l["kind"]: l for l in c.get("/api/usage", headers=h).json()["limits"]}["itpm"]["remaining"]
+        other = login(c, "cache-refund-2")
+        chat2 = c.post("/api/chats", json={}, headers=other).json()
+        fake_llama.FAKE["cached_tokens"] = 150
+        _send(c, other, chat2["chat_id"], "x" * 600)
+        cached = {l["kind"]: l for l in c.get("/api/usage", headers=other).json()["limits"]}["itpm"]["remaining"]
+    assert cached - uncached >= 140                           # the 150 cached tokens came back

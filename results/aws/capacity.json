@@ -1,0 +1,11 @@
+{
+  "url": "http://<alb>",
+  "slots": 4,
+  "max_tokens": 200,
+  "single_tps": 25.51,
+  "aggregate_tps": 51.3,
+  "seconds_per_request_full": 15.59,
+  "max_rate": 0.2565,
+  "ttft_ms_single": 59.5,
+  "ttft_ms_full": 576.2
+}

@@ -43,3 +43,5 @@ results/.*
 # AWS run outputs: account id, ARNs, endpoints (not for the repo)
 results/aws-outputs.json
 results/aws-preflight.json
+cdk/cdk.out.models/
+results/aws-models-outputs.json

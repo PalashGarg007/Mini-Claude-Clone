@@ -1,0 +1,87 @@
+[
+  {
+    "check": "web page",
+    "ok": true,
+    "detail": "HTTP 200"
+  },
+  {
+    "check": "auth config through the front door",
+    "ok": true,
+    "detail": "cognito"
+  },
+  {
+    "check": "model ready",
+    "ok": true,
+    "detail": "after 0 s"
+  },
+  {
+    "check": "ALB refuses /api without the CloudFront secret",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "check": "ALB hides /internal",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "check": "debug slots (course notebook)",
+    "ok": true,
+    "detail": "4 slots"
+  },
+  {
+    "check": "/v1/chat keyless (open)",
+    "ok": true,
+    "detail": "HTTP 200"
+  },
+  {
+    "check": "/v1/chat bad token is 401",
+    "ok": true,
+    "detail": "HTTP 401"
+  },
+  {
+    "check": "/v1/chat with a client-credentials token",
+    "ok": true,
+    "detail": "token HTTP 200, chat HTTP 200"
+  },
+  {
+    "check": "stream an answer through the front door",
+    "ok": true,
+    "detail": "25 deltas, 0 pings, 1.5 s"
+  },
+  {
+    "check": "auto title (SQS -> worker -> gateway)",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "check": "search finds the new chat",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "check": "project file used as a source",
+    "ok": true,
+    "detail": "upload HTTP 201"
+  },
+  {
+    "check": "closing the stream frees the llama slot (after the resume window)",
+    "ok": true,
+    "detail": "11.9 s; still generating at 2 s: True"
+  },
+  {
+    "check": "deletes (project chats removed by the worker)",
+    "ok": true,
+    "detail": "[204, 204, 204]"
+  },
+  {
+    "check": "dead-letter queues empty",
+    "ok": true,
+    "detail": "{\"EventsDlqACDA5DFF\": 0, \"TitlesDlqA80866F8\": 0}"
+  },
+  {
+    "check": "EMF metrics in CloudWatch",
+    "ok": true,
+    "detail": "AdmissionQueued, CachedPromptTokens, OutputTokens, OutputTokensPerSecond, QueueWaitMs, RequestsQueued"
+  }
+]

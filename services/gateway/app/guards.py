@@ -77,6 +77,18 @@ async def refund_output(st, principal: str, max_tokens: int, used: int, v1: bool
         pass
 
 
+async def refund_cached_input(st, principal: str, cached_tokens: int, v1: bool = False) -> None:
+    """Input tokens llama already had in its prompt cache (the unchanged start of a chat) cost no
+    prefill: give them back, so a long chat is charged for what the CPU actually read."""
+    if not st.s.limits_enabled or cached_tokens <= 0:
+        return
+    rate, burst = per_minute(st.s.v1_itpm if v1 else st.s.itpm)
+    try:
+        await st.store.take_tokens(principal, "itpm", -cached_tokens, rate, burst)
+    except Exception:  # noqa: BLE001 - a lost refund only makes the limit stricter
+        pass
+
+
 def record(st, route: str, stats: Stats, outcome: str) -> None:
     M.REQUESTS.labels(route, outcome).inc()
     if stats.queue_ms is not None:

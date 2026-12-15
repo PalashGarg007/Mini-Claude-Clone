@@ -98,9 +98,9 @@
 - [x] Safety: no secret in the prompt by default; normalized filter with streaming hold-back
 - [x] Observability: Prometheus + Grafana dashboard (TTFT, tok/s, slots, queue, 429s); CloudWatch EMF for AWS
 - [x] Windows support: `make.ps1`, a PowerShell port of every Makefile target
-- [x] Tests: 184 pytest tests (incl. 22 CDK template tests and 9 AWS settings-parity tests), Artillery load tests, 8 Break scenarios with before/after evidence, a smoke test for local and AWS
+- [x] Tests: 187 pytest tests (incl. 24 CDK template tests and 9 AWS settings-parity tests), Artillery load tests, 8 Break scenarios with before/after evidence, a smoke test for local and AWS
 - [x] AWS stack (CDK) written and pre-flight tested: `cdk synth` clean, template tests green
-- [ ] AWS deployment: not deployed yet
+- [x] AWS deployment: deployed and measured on Fargate ARM64 (Graviton3); smoke test 17/17, course load tests and Break C on the real ALB (see [docs/AWS_DEPLOY_LOG.md](docs/AWS_DEPLOY_LOG.md))
 
 ---
 
@@ -179,6 +179,8 @@ Then three new components:
 - **Export**: one chat as Markdown or JSON, or the whole account as one JSON file, streamed one chat at a time.
 - **Point-in-time recovery**: the table can be restored to any second of the last 35 days, and `-c table_name=` points the stack at the restored table.
 
+**Step 15: AWS.** We deployed the stack (21 minutes the first time, OpenSearch being most of it; updates take 3–8 minutes), with the model bucket in its own small stack so a teardown never deletes the model. The smoke test passed 17/17 on the first try. Fargate gave us Graviton3 cores, and the ARM64 choice paid off: 51 aggregate tok/s and 0.26 req/s, against 19–33 tok/s and 0.10–0.17 req/s in the course's x86 runs. The course tests behaved as designed: containment 20/20 at 8.4 s; collapse 24 served and 23 turned away with a fast 429, zero server errors; Break C defended on a real 15-second ALB (200 after 21 s instead of a 504). The surprise was prefill: Graviton3 reads prompts at ~80 tok/s, 2.5× slower than the M4, so a long prompt, not the answer, is what users wait for. We retuned from the numbers: per-user limits that no longer promise more than the cluster delivers (10 messages, 3,000 output and 8,000 input tokens per minute, with cached prompt tokens refunded because they cost no prefill), a 40 s chat queue timeout, and file passages cut to 500 tokens. The graded path measured the same after the tuning.
+
 ---
 
 ## 5. Test results
@@ -187,9 +189,24 @@ We tested on two machines, both **CPU only, 4 threads**:
 - **Machine A:** Apple M4, macOS, Docker arm64. The tables below are from machine A unless they say otherwise.
 - **Machine B:** Windows PC, Docker x86, run with `make.ps1`. Its results are in [results/windows/](results/windows/).
 
-Both machines are faster than Fargate: the course notebook measured 19–33 aggregate tok/s there.
+Both machines are faster than Fargate. The AWS results (Fargate 4 vCPU, Graviton3) are in the next table and in [docs/AWS_DEPLOY_LOG.md](docs/AWS_DEPLOY_LOG.md).
 
-**Unit and integration tests:** `make test` passes **184/184** in about 105 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
+**On AWS (Fargate 4 vCPU ARM64 = Graviton3, 4 slots; keyless like the TAs):**
+
+| Measurement | Result |
+|---|---|
+| decode, one request / 4 at once | **25.5 tok/s** / 13.5 tok/s each, **51.3 aggregate** (course x86 notebook: 12.8–22.9 / 19–33) |
+| max sustainable rate (200-token answers) | **0.26 req/s** (course x86: 0.10–0.17) |
+| prefill (reading the prompt) | **~80 tok/s**: 437 / 1,324 / 2,626 tokens take 5.1 / 16.0 / 34.5 s; 2.5× slower than the M4 (~200 tok/s), so long prompts dominate time to first token |
+| containment, 20 over 240 s | **20/20**, p50 / p99 8.4 / 8.5 s |
+| collapse, 47 over 60 s | **24 × 200, 23 × 429, 0 × 5xx**, p50 / p99 14.0 / 52.6 s |
+| streaming TTFT at 1 / 4 / 8 / 16 users | 0.16 / 0.28 / 9.8 / 19.0 s (p50); 16 users: 12 × 429, no errors |
+| Break C, ALB idle 15 s, 512-token answer, no streaming | **200 after ~21 s** (base: 504 at 15 s); 0 ELB 504s |
+| client abort through ALB / CloudFront | slot free in 0.6 s / after the 10 s resume window (10.2 s) |
+| cold start pieces | model from S3 in 2.2 s (580 MB/s via the S3 endpoint), llama-server loads it in 0.9 s |
+| smoke test | **17/17** |
+
+**Unit and integration tests:** `make test` passes **187/187** in about 105 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
 
 **Capacity:**
 
@@ -291,7 +308,7 @@ open http://localhost:8080   # sign in with any name
 **Test it:**
 
 ```bash
-make venv && make test                      # 184 tests, no Docker needed
+make venv && make test                      # 187 tests, no Docker needed
 make capacity                               # tok/s, max rate, Artillery settings for the TAs
 make loadtest                               # course containment + collapse, TTFT ramp
 make break-A                                # also break-B, -C, -D, -H, -I, -J, -K
@@ -320,23 +337,23 @@ curl -s localhost:8000/v1/chat -H "Authorization: Bearer $(make -s oauth-token)"
 | `oauth` | `LLM_CLIENT_ID=<id> LLM_CLIENT_SECRET=<secret> artillery run load-test/load-test.yml` (our copies fetch the token) |
 | `key` | `LLM_API_KEY=<key> artillery run load-test/load-test.yml` (local only; not enabled on the graded stack) |
 
-Before grading, run `make capacity GATEWAY=http://<ALB DNS>` on the deployed stack for the `duration` / `arrivalCount` values. Read latency from `vusers.session_length`. 429s under collapse are intended, and `v1.error_body.*` counts any 200 that carried an error.
+**Measured on the deployed stack (2026-12-15):** `load-test.yml` duration **60**, arrivalCount **47** (3× capacity, must collapse); `load-test-containment.yml` duration **240**, arrivalCount **20** (⅓ capacity, must stay clean). Re-measure with `make aws-capacity` if the stack is redeployed (Fargate may hand out other CPUs). Read latency from `vusers.session_length`. 429s under collapse are intended, and `v1.error_body.*` counts any 200 that carried an error.
 
 ---
 
-## 7. Next: deploy to AWS
+## 7. AWS: deploy, measure, tune
 
-The stack is written and pre-flight tested; it has not been deployed. Steps, in order:
+Deployed and measured on 2026-12-15; every step and its output is in [docs/AWS_DEPLOY_LOG.md](docs/AWS_DEPLOY_LOG.md). The model bucket has its own small stack (`make aws-bucket`), so it survives `make aws-destroy`. Steps, in order:
 
 | Step | Command | Who |
 |---|---|---|
 | 1. Everything checkable without AWS | `make preflight` (all tests + `cdk synth` + local smoke test) | anyone |
-| 2. Model bucket | set `MODEL_BUCKET=` in `.env`, then `make seed` (uploads the 1.3 GB GGUF once) | the account owner |
+| 2. Model bucket | `make aws-bucket` (its own stack, kept on destroy), then `make seed` (and `make seed-small`) | the account owner |
 | 3. Account checks (read-only) | `make aws-preflight`: credentials, `cdk bootstrap`, model in S3, OpenSearch service-linked role, Fargate vCPU quota, Docker arm64, budget alarm; prints the fix for each miss | the account owner |
 | 4. Deploy | `make aws-deploy` (builds the ARM64 images; ~20–25 min the first time, OpenSearch is the slowest part) | the account owner |
 | 5. Smoke test | `make aws-smoke` (creates and deletes a throwaway Cognito user) | anyone with access |
-| 6. Measure | `/proc/cpuinfo`, `make capacity GATEWAY=http://<PublicAlbDns>` (the TA numbers), Break C with `-c alb_idle_timeout_s=15`, then the same with `-c inference_arch=amd64` | team |
-| 7. Retune limits | `make aws-deploy STACK_ARGS='-c gateway_env={"LIMIT_OTPM":"2000","QUOTA_OUTPUT_TOKENS":"20000"}'` etc., from the measured capacity: at Fargate speed one user's 8k output tokens/min is more than the whole cluster produces (~2k/min) | team |
+| 6. Measure | `make aws-capacity` (the TA numbers), `make aws-loadtest CONTAINMENT=240:20 COLLAPSE=60:47`, `make aws-ttft-ramp`, `scripts/aws_abort_test.py`, Break C with `STACK_ARGS="-c alb_idle_timeout_s=15"` and `ALB_DNS=... python scripts/break_scenarios.py run C`; later the same with `-c inference_arch=amd64` | team |
+| 7. Retune limits | `make aws-deploy GATEWAY_ENV='{"LIMIT_OTPM":"2000","QUOTA_OUTPUT_TOKENS":"20000"}'` etc., from the measured capacity: at Fargate speed one user's 8k output tokens/min is more than the whole cluster produces (~2k/min) | team |
 
 - **Cost:** about **$0.30–0.34/h (~$7–8/day)**; `make aws-sleep` scales llama-server to 0 overnight, `make aws-wake` brings it back (cold start ~2 min).
 - **Teardown:** `make aws-destroy` (the model bucket is outside the stack and stays).

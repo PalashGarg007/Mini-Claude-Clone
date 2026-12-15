@@ -296,7 +296,7 @@ One DynamoDB item, read by the gateway every `SWITCHES_POLL_S` (10 s); if Dynamo
 
 ## Testing
 
-`make test` runs 184 tests in about 105 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
+`make test` runs 187 tests in about 105 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
 
 | Suite | Covers |
 |---|---|
@@ -317,7 +317,7 @@ One DynamoDB item, read by the gateway every `SWITCHES_POLL_S` (10 s); if Dynamo
 | `test_small_model.py` | titles go to the small model, jobs and chat to the main one; the small model down → fallback to the main model; no small model → nothing changes |
 | `test_export.py` | Markdown and JSON export of one chat; owner-only; the account export is valid JSON with every chat and project file text |
 | `test_quota.py` | the window opens, accumulates and expires; the ledger; a UI user is stopped at the limit (429 `quota`, Retry-After ≈ 5 h, retries refused too), other users and `/v1/chat` are not; usage shows an unopened window; nonsense quota settings stop startup |
-| `cdk/tests/test_stack.py` | 22 template tests: the pre-flight findings above, plus secrets only via Secrets Manager, no local-only setting in any task, Cognito clients, optional search, model bucket read-only and required, circuit breakers, drain (deregistration 180 s, llama 100/200 with a 120 s stop timeout), point-in-time recovery and the restore path, the optional small model, the worker's window size, course outputs, log retention |
+| `cdk/tests/test_stack.py` | 24 template tests: the pre-flight findings above, plus secrets only via Secrets Manager, no local-only setting in any task, Cognito clients, optional search, model bucket read-only (defaults to the models stack's bucket), the models stack keeps its bucket, the AWS-tuned limits and their override, circuit breakers, drain (deregistration 180 s, llama 100/200 with a 120 s stop timeout), point-in-time recovery and the restore path, the optional small model, the worker's window size, course outputs, log retention |
 | `test_worker.py` | title end to end, rename wins, no capacity → no receive (no DLQ), index + delete, late index after delete, failing handler → DLQ, reindex backfills every user's chats and a second run does not duplicate |
 
 ---
@@ -445,7 +445,11 @@ Measured with the preset (`results/sim-*`):
 | EC2 c7g.xlarge + ECS capacity provider | ~0.145 | faster warm restarts (model on EBS) | best per $ | ASG/AMI to own |
 | GPU g4dn.xlarge | ~0.53 | slow (big image + driver) | 5–10× | overkill for 2B |
 
-**Built (`cdk/stack.py`, stack `Week12ClaudeCloneStack`), not yet deployed:**
+**Deployed and measured on 2026-12-15** (step-by-step log: [AWS_DEPLOY_LOG.md](AWS_DEPLOY_LOG.md)). Two stacks: `Week12ClaudeCloneModels` (the model bucket: versioned, private, kept when anything is destroyed; `make aws-bucket`, then `make seed`) and `Week12ClaudeCloneStack` below, which finds the bucket by its fixed name `mini-claude-models-<account>-<region>` (or `-c model_bucket` / `MODEL_BUCKET`). The bucket is not inside the main stack because in one deploy the llama task would start while the new bucket is still empty (the fetcher fails and the deploy rolls back), and a teardown would delete 1.3 GB that then has to be uploaded again.
+
+**Measured:** Fargate gave Graviton3 (Neoverse V1). Decode 25.5 tok/s alone, 51.3 aggregate with 4 slots, max 0.26 req/s (course x86: 0.10–0.17). Prefill ~80 tok/s, 2.5× slower than the M4, so long prompts dominate time to first token. Containment 20/20 (p99 8.5 s), collapse 24 × 200 / 23 × 429 / 0 × 5xx, Break C defended on a 15 s ALB, aborts free the slot through ALB (0.6 s) and CloudFront (after the 10 s resume window). From these, `cdk/task_env.py` `AWS_TUNED` sets the AWS gateway defaults: `LIMIT_OTPM` 3000, `LIMIT_RPM` 10, `LIMIT_ITPM` 8000 (prompt tokens llama had cached are refunded: they cost no prefill), `QUEUE_TIMEOUT_S` 40, `KNOWLEDGE_MAX_TOKENS` 500. The local `.env` keeps the laptop defaults.
+
+**The stack (`cdk/stack.py`, `Week12ClaudeCloneStack`):**
 
 ```
 Browser --HTTPS--> CloudFront --> S3 (UI files)
@@ -539,8 +543,9 @@ infra/local/                    Prometheus, Grafana dashboard, ALB-like idle-tim
 load-test/                      course containment + collapse (with x-api-key), TTFT ramp + processor.js
 scripts/                        measure_throughput, break_scenarios (course), break_local (H-K), llm_auth (key/OAuth),
                                  run_evidence.sh, summarize_artillery, seed (S3 upload), aws_preflight, aws_smoke
-tests/                          fake_llama + 162 tests
-cdk/                            stack.py (AWS), task_env.py (every container's settings), app.py, tests/ (22)
+tests/                          fake_llama + 163 tests
+cdk/                            stack.py (AWS), task_env.py (every container's settings + AWS_TUNED), app.py,
+                                 models_stack.py + models_app.py (the model bucket), tests/ (24)
 .github/workflows/ci.yml        CI: tests on Linux + Windows, cdk synth, compose/script/line-ending checks, make.ps1 parse
 make.ps1                        Windows PowerShell port of the Makefile (results go to results/windows/)
 results/                        evidence from machine A (macOS); results/windows/ from machine B (Windows)

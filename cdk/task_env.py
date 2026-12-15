@@ -76,6 +76,19 @@ def inference_env(ctx: Dict[str, str]) -> Dict[str, str]:
     }
 
 
+# Tuned from the first AWS measurements (2026-12-15, Fargate 4 vCPU Graviton3, 4 slots; see
+# docs/AWS_DEPLOY_LOG.md): decode 25.5 tok/s alone, 51 tok/s aggregate (~3,080 output tokens/min,
+# ~15.6 answers/min of 200 tokens), prefill only ~80 tok/s (~4,800 fresh input tokens/min).
+# A limit should not promise one user more than the whole cluster can do. `-c gateway_env=` wins.
+AWS_TUNED: Dict[str, str] = {
+    "LIMIT_OTPM": "3000",             # was 8000: more than the cluster produces per minute
+    "LIMIT_RPM": "10",                # was 20: the cluster finishes ~15.6 answers per minute
+    "LIMIT_ITPM": "8000",             # was 40000: prefill capacity ~4,800 tokens/min; cached tokens are refunded
+    "QUEUE_TIMEOUT_S": "40",          # was 20: the 8th in the queue waits ~31 s at full load
+    "KNOWLEDGE_MAX_TOKENS": "500",    # was 800: each 100 passage tokens add ~1.2 s to the first token
+}
+
+
 def small_inference_env(ctx: Dict[str, str]) -> Dict[str, str]:
     """The small background model: short jobs (titles <= 16 tokens, summaries <= 256)."""
     return {"MODEL_PATH": "/models/model.gguf", "LLAMA_PORT": str(INFERENCE_PORT),
@@ -112,6 +125,7 @@ def gateway_env(ctx: Dict[str, str], *, region: str, table: str, queue_url: str,
         # longer than the ALB idle timeout (else: random 502s), shorter than the ECS stop timeout
         "UVICORN_KEEP_ALIVE_S": str(int(ctx["alb_idle_timeout_s"]) + 10),
         "UVICORN_GRACEFUL_S": "100",
+        **AWS_TUNED,
     }
     if ctx.get("background_model") == "true":
         env["BACKGROUND_INFERENCE_URL"] = "http://inference-small.{}:{}".format(NAMESPACE, INFERENCE_PORT)

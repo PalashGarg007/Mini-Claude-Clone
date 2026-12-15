@@ -1,0 +1,20 @@
+[
+ {
+  "prompt_tokens": 437,
+  "status": 200,
+  "ttft_s": 5.13,
+  "prefill_tok_s": 85
+ },
+ {
+  "prompt_tokens": 1324,
+  "status": 200,
+  "ttft_s": 15.96,
+  "prefill_tok_s": 83
+ },
+ {
+  "prompt_tokens": 2626,
+  "status": 200,
+  "ttft_s": 34.46,
+  "prefill_tok_s": 76
+ }
+]

@@ -18,7 +18,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 DEFAULTS = dict(prefill_s=0.0, token_s=0.0, tokens=["Hello", " there", "!"], drop_after=None, health_status=200,
-                overflow_once=False, deferred=0)
+                overflow_once=False, deferred=0, cached_tokens=0)
 FAKE = dict(DEFAULTS)
 OBS = dict(inflight=0, max_inflight=0, completed=0, cancelled=0, requests=[])
 _lock = threading.Lock()
@@ -88,7 +88,7 @@ async def completions(request: Request):
                 await asyncio.sleep(FAKE["token_s"])
             yield "data: {}\n\n".format(json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}))
             yield "data: {}\n\n".format(json.dumps({"choices": [], "usage": {
-                "prompt_tokens": prompt_tokens, "completion_tokens": len(tokens), "prompt_tokens_details": {"cached_tokens": 0}},
+                "prompt_tokens": prompt_tokens, "completion_tokens": len(tokens), "prompt_tokens_details": {"cached_tokens": FAKE["cached_tokens"]}},
                 "timings": {"prompt_ms": 10.0, "predicted_per_second": 20.0}}))
             yield "data: [DONE]\n\n"
             done = True
