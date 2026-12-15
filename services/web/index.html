@@ -23,10 +23,16 @@
       <nav id="chat-list" class="chat-list" aria-label="Projects and chats"></nav>
       <div class="sidebar-bottom">
         <section id="usage" class="usage" aria-label="Usage" hidden>
-          <div class="usage-head"><span>Usage</span><span class="muted">per minute</span></div>
-          <div id="usage-limits"></div>
-          <div id="usage-reset" class="muted small"></div>
-          <div id="usage-window"></div>
+          <button id="usage-toggle" class="usage-head usage-toggle" type="button" aria-expanded="true" aria-controls="usage-body">
+            <span class="usage-title"><span class="chev" aria-hidden="true">▾</span>Usage</span>
+            <span id="usage-summary" class="muted"></span>
+          </button>
+          <div id="usage-body" class="usage-body">
+            <div class="usage-sub muted small">Per minute</div>
+            <div id="usage-limits"></div>
+            <div id="usage-reset" class="muted small"></div>
+            <div id="usage-window"></div>
+          </div>
         </section>
         <div id="model-status" class="model-status" title="llama-server status">
           <span class="dot"></span><span class="label">checking model…</span>

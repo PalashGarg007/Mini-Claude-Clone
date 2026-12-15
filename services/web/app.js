@@ -194,15 +194,13 @@ function chatItem(chat, snippetHtml, { showProject = true, date = false } = {}) 
     s.innerHTML = DOMPurify.sanitize(snippetHtml, { ALLOWED_TAGS: ["em"] });
     open.appendChild(s);
   }
-  const menu = document.createElement("span");
-  menu.className = "menu";
-  const ren = iconButton("✎", "Rename", () => renameChat(chat));
-  const mov = iconButton("⇄", "Move to project", () => moveChat(chat));
-  const exp = iconButton("⤓", "Export", () => exportChat(chat));
-  const del = iconButton("🗑", "Delete", () => deleteChat(chat));
-  menu.append(ren, mov, exp, del);
   row.prepend(open);
-  row.append(menu);
+  row.append(rowMenu("Chat options", [
+    { icon: "✎", label: "Rename", fn: () => renameChat(chat) },
+    { icon: "⇄", label: "Move to project", fn: () => moveChat(chat) },
+    { icon: "⤓", label: "Export", fn: () => exportChat(chat) },
+    { icon: "🗑", label: "Delete", fn: () => deleteChat(chat), danger: true },
+  ]));
   return row;
 }
 
@@ -212,12 +210,81 @@ function projectItem(p) {
   const open = document.createElement("button");
   open.className = "open"; open.type = "button"; open.textContent = p.name;
   open.onclick = () => openProject(p.project_id);
-  const menu = document.createElement("span");
-  menu.className = "menu";
-  menu.append(iconButton("✎", "Rename project", () => renameProject(p)), iconButton("🗑", "Delete project", () => deleteProject(p)));
-  row.append(open, menu);
+  row.append(open, rowMenu("Project options", [
+    { icon: "✎", label: "Rename", fn: () => renameProject(p) },
+    { icon: "🗑", label: "Delete", fn: () => deleteProject(p), danger: true },
+  ]));
   return row;
 }
+
+// ------------------------------------------------------------------ row menu (⋯)
+// One "⋯" button per row opens a small menu. It is placed with position: fixed next to the
+// button (so the sidebar's scrolling never clips it) and closes on an outside click, Escape,
+// scrolling or resizing. Arrow keys move between items.
+let openMenu = null;
+
+function closeRowMenu(refocus) {
+  if (!openMenu) return;
+  const { btn, pop } = openMenu;
+  openMenu = null;
+  pop.remove();
+  btn.setAttribute("aria-expanded", "false");
+  const row = btn.closest(".chat-item");
+  if (row) row.classList.remove("menu-open");
+  if (refocus) btn.focus();
+}
+
+function rowMenu(label, items) {
+  const btn = document.createElement("button");
+  btn.type = "button"; btn.className = "icon-btn more-btn"; btn.textContent = "⋯";
+  btn.title = label; btn.setAttribute("aria-label", label);
+  btn.setAttribute("aria-haspopup", "menu"); btn.setAttribute("aria-expanded", "false");
+  btn.onclick = (e) => {
+    e.stopPropagation();
+    const same = openMenu && openMenu.btn === btn;
+    closeRowMenu();
+    if (!same) showRowMenu(btn, items);
+  };
+  return btn;
+}
+
+function showRowMenu(btn, items) {
+  const pop = document.createElement("div");
+  pop.className = "row-menu"; pop.setAttribute("role", "menu");
+  items.forEach((it, i) => {
+    if (it.danger && i > 0) { const sep = document.createElement("div"); sep.className = "row-menu-sep"; pop.appendChild(sep); }
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "row-menu-item" + (it.danger ? " danger" : ""); b.setAttribute("role", "menuitem");
+    const ico = document.createElement("span"); ico.className = "ico"; ico.setAttribute("aria-hidden", "true"); ico.textContent = it.icon;
+    const txt = document.createElement("span"); txt.textContent = it.label;
+    b.append(ico, txt);
+    b.onclick = (e) => { e.stopPropagation(); closeRowMenu(); it.fn(); };
+    pop.appendChild(b);
+  });
+  pop.addEventListener("keydown", (e) => {
+    const all = [...pop.querySelectorAll(".row-menu-item")], i = all.indexOf(document.activeElement);
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      all[(i + (e.key === "ArrowDown" ? 1 : all.length - 1)) % all.length].focus();
+    } else if (e.key === "Escape") { e.preventDefault(); closeRowMenu(true); }
+    else if (e.key === "Tab") closeRowMenu();
+  });
+  document.body.appendChild(pop);
+  const r = btn.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
+  const left = Math.min(Math.max(8, r.right - w), window.innerWidth - w - 8);
+  const top = r.bottom + 4 + h > window.innerHeight - 8 ? r.top - h - 4 : r.bottom + 4;   // open upward near the bottom
+  pop.style.left = left + "px"; pop.style.top = Math.max(8, top) + "px";
+  btn.setAttribute("aria-expanded", "true");
+  const row = btn.closest(".chat-item");
+  if (row) row.classList.add("menu-open");
+  openMenu = { btn, pop };
+  pop.querySelector(".row-menu-item").focus();
+}
+
+document.addEventListener("click", (e) => { if (openMenu && !openMenu.pop.contains(e.target)) closeRowMenu(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && openMenu) closeRowMenu(true); });
+window.addEventListener("resize", () => closeRowMenu());
+document.addEventListener("scroll", () => closeRowMenu(), true);
 
 const projectOf = (chat) => chat && chat.project_id ? state.projects.find((p) => p.project_id === chat.project_id) : null;
 
@@ -922,6 +989,29 @@ const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", m
 const quotaText = (resetAt) => "You've reached the usage limit for this 5-hour window."
   + (resetAt ? " It resets at " + clock(resetAt) + "." : "");
 
+// The usage panel can be collapsed to one line (remembered in this browser).
+function setUsageCollapsed(collapsed) {
+  $("#usage").classList.toggle("collapsed", collapsed);
+  $("#usage-body").hidden = collapsed;
+  $("#usage-toggle").setAttribute("aria-expanded", String(!collapsed));
+  localStorage.setItem("mcc.usageCollapsed", collapsed ? "1" : "0");
+  renderUsageSummary(state.usage);
+}
+
+// One line for the collapsed header: the tightest limit, or when the 5-hour window resets.
+function renderUsageSummary(u) {
+  const el = $("#usage-summary");
+  el.className = "muted";
+  if (!u || !$("#usage").classList.contains("collapsed")) { el.textContent = ""; return; }
+  const q = u.quota && u.quota.enabled ? u.quota : null;
+  const fracs = u.limits.map((l) => (l.limit ? l.remaining / l.limit : 1));
+  if (q) for (const v of [q.messages, q.output_tokens]) if (v.limit) fracs.push(Math.max(0, v.limit - v.used) / v.limit);
+  const low = fracs.length ? Math.min(...fracs) : 1;
+  if (q && low <= 0 && q.resets_at) el.textContent = "limit reached · resets " + clock(q.resets_at);
+  else el.textContent = Math.round(low * 100) + "% left";
+  if (low < 0.2) el.className = low <= 0 ? "error" : "warn-text";
+}
+
 function renderUsage(u) {
   const box = $("#usage"), ctx = $("#context-meter");
   box.hidden = !u || !u.limits_enabled;
@@ -937,6 +1027,7 @@ function renderUsage(u) {
     list.appendChild(meterRow(l.label, fmtTokens(l.remaining) + " / " + fmtTokens(l.limit) + " left", frac, title));
   }
   $("#usage-reset").textContent = refill > 0 ? "Fully refilled in " + Math.ceil(refill) + " s" : "All limits available";
+  renderUsageSummary(u);
   const q = u.quota, win = $("#usage-window");
   win.textContent = "";
   if (q && q.enabled) {                                        // the 5-hour window (like Claude's usage limit)
@@ -1018,6 +1109,8 @@ async function init() {
   $("#new-chat").addEventListener("click", newChat);
   $("#logout").addEventListener("click", logout);
   $("#export-all").addEventListener("click", exportAccount);
+  $("#usage-toggle").addEventListener("click", () => setUsageCollapsed(!$("#usage").classList.contains("collapsed")));
+  setUsageCollapsed(localStorage.getItem("mcc.usageCollapsed") === "1");
   $("#search").addEventListener("input", onSearch);
   $("#login-form").addEventListener("submit", submitLogin);
   $("#signup").addEventListener("click", signup);

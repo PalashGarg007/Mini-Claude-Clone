@@ -37,7 +37,7 @@
   {
     "check": "stream an answer through the front door",
     "ok": true,
-    "detail": "26 deltas, 0 pings, 0.7 s"
+    "detail": "28 deltas, 0 pings, 0.7 s"
   },
   {
     "check": "auto title (SQS -> worker -> gateway)",
