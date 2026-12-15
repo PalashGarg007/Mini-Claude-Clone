@@ -82,6 +82,12 @@
 - [x] 5-hour usage window per chat-UI user (messages and output tokens, like Claude's usage limits) plus a daily usage ledger; `/v1/chat` is never limited by it
 - [x] Runtime switches without a deploy: read-only maintenance, pause background jobs, keyless `/v1/chat` on/off, brownout, a UI banner (`make switch`)
 - [x] Robustness: gateway and llama-server drain on shutdown (deploys don't cut answers), outbox + sweeper for events that must not be lost, search outages retried instead of dead-lettered, long chats read only the window that fits
+- [x] Async jobs: `POST /v1/jobs` queues a request, `GET /v1/jobs/{id}` returns the result; run at background priority, so jobs soak up idle capacity and never make an interactive user wait
+- [x] Resumable streams: a dropped connection keeps the answer generating for 10 s; the UI reconnects and continues where it stopped (an explicit Stop still cancels at once)
+- [x] Conversation summarizer: when a chat no longer fits the context window, the worker folds the trimmed turns into a running summary that the model gets instead (shown in the chat, labeled as automatic)
+- [x] Optional small background model (Qwen3.5-0.8B): titles and summaries never take a main-model slot; falls back to the main model if it is down (`make up-small`, `-c background_model=true`)
+- [x] Export: one chat as Markdown or JSON, or the whole account (chats, projects, file text) as one JSON file
+- [x] Recovery: DynamoDB point-in-time recovery (any second of the last 35 days) with a restore path (`-c table_name=<restored>`)
 - [x] CI (GitHub Actions): tests on Linux and Windows, `cdk synth`, compose/script/line-ending checks on every push
 - [x] Projects: folders of chats with shared instructions (counted exactly, capped at 500 tokens, set from `.env`); move chats in and out; deleting a project deletes its chats in the background
 - [x] Project files: upload text files; each message gets the best matching passages (BM25 keyword search, at most 800 tokens) and the answer lists its sources
@@ -92,7 +98,7 @@
 - [x] Safety: no secret in the prompt by default; normalized filter with streaming hold-back
 - [x] Observability: Prometheus + Grafana dashboard (TTFT, tok/s, slots, queue, 429s); CloudWatch EMF for AWS
 - [x] Windows support: `make.ps1`, a PowerShell port of every Makefile target
-- [x] Tests: 162 pytest tests (incl. 19 CDK template tests and 9 AWS settings-parity tests), Artillery load tests, 8 Break scenarios with before/after evidence, a smoke test for local and AWS
+- [x] Tests: 184 pytest tests (incl. 22 CDK template tests and 9 AWS settings-parity tests), Artillery load tests, 8 Break scenarios with before/after evidence, a smoke test for local and AWS
 - [x] AWS stack (CDK) written and pre-flight tested: `cdk synth` clean, template tests green
 - [ ] AWS deployment: not deployed yet
 
@@ -165,6 +171,14 @@ Then three new components:
 - **5-hour usage window + ledger**: like Claude's usage limits, each chat-UI user gets 200 messages and 60k output tokens per 5-hour window (from `.env`), shown in the usage meter with its reset time; a daily ledger row per user records messages and tokens. The graded `/v1/chat` path never sees it.
 - **CI**: GitHub Actions runs the tests on Linux and Windows, `cdk synth`, and checks for compose, shell scripts, line endings and `make.ps1` on every push, so a change from one machine can't silently break the other.
 
+**Step 14: more components.** Six more pieces, each aimed at a constraint we kept running into:
+- **Async jobs** (`/v1/jobs`): a caller that does not need the answer right away queues it and polls. The worker runs jobs at background priority through the same admission control, only when a slot is free, so jobs fill idle capacity instead of competing with interactive users, and no connection is held open for a proxy to time out. A job whose worker dies is taken over after 5 minutes; a busy model puts the job back with a delay as a new message, so waiting never counts toward the dead-letter queue.
+- **Resumable streams**: the answer now runs as its own task and the HTTP response only reads from it. If the connection drops, generation goes on for 10 s; the UI reconnects (`GET .../stream?after=N`) and gets the missed text, then the rest. If nobody comes back, the answer is cancelled and the slot freed, as before. A retried send with the same message id joins the live answer instead of a 409. `/v1/chat` is unchanged, so Break C still frees the slot at once there.
+- **Conversation summarizer**: our tightest limit is the 4,096-token window, and long chats used to lose their old turns silently. Now the worker (with spare capacity only) folds what fell out of the window into a running summary, in steps that always fit its own prompt, and the gateway sends that summary in place of the lost turns. The chat shows it, labeled as written by the model.
+- **Small background model**: an optional Qwen3.5-0.8B server (0.53 GB) does titles and summaries, so background work never takes a main-model slot. If it is down, the work falls back to the main model at background priority. Measured on machine A (`make up-small`): the model loads in ~6 s; one chat message cost the main model 316 tokens (the answer) and the small model 5 (the title "Write-Ahead Logging"); a 33-token summary took 0.95 s at 79 tok/s. Its summaries are usable but loose, which is why the UI labels them.
+- **Export**: one chat as Markdown or JSON, or the whole account as one JSON file, streamed one chat at a time.
+- **Point-in-time recovery**: the table can be restored to any second of the last 35 days, and `-c table_name=` points the stack at the restored table.
+
 ---
 
 ## 5. Test results
@@ -175,7 +189,7 @@ We tested on two machines, both **CPU only, 4 threads**:
 
 Both machines are faster than Fargate: the course notebook measured 19–33 aggregate tok/s there.
 
-**Unit and integration tests:** `make test` passes **162/162** in about 85 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
+**Unit and integration tests:** `make test` passes **184/184** in about 105 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
 
 **Capacity:**
 
@@ -270,12 +284,14 @@ open http://localhost:8080   # sign in with any name
 **Optional extras:**
 - `make up-all` adds OpenSearch (the sidebar's "Search chats" box), Grafana (http://localhost:3000) and Prometheus (http://localhost:9090). Chat search is on only with `make up-all`: plain `make up` leaves `SEARCH_URL` empty and hides the box. Messages are indexed as they are sent, so after switching search on, run `make reindex` once to add older chats.
 - `make up-open` also accepts `/v1/chat` with no credential, so the professor's files run unchanged.
+- `make download-small-model` (0.53 GB, once) then `make up-small`: everything above plus Qwen3.5-0.8B for titles and summaries.
+- Async jobs: `curl -s localhost:8000/v1/jobs -H "x-api-key: $(make -s apikey)" -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"Explain backpressure."}],"max_tokens":200}'` returns a `job_id`; poll `GET /v1/jobs/<job_id>` with the same header until `status` is `done`.
 - `make up-aws-sim` caps the model's CPU and turns on the fault injection, so a local machine behaves like Fargate. `make up` turns it off again.
 
 **Test it:**
 
 ```bash
-make venv && make test                      # 162 tests, no Docker needed
+make venv && make test                      # 184 tests, no Docker needed
 make capacity                               # tok/s, max rate, Artillery settings for the TAs
 make loadtest                               # course containment + collapse, TTFT ramp
 make break-A                                # also break-B, -C, -D, -H, -I, -J, -K
@@ -325,6 +341,13 @@ The stack is written and pre-flight tested; it has not been deployed. Steps, in 
 - **Cost:** about **$0.30–0.34/h (~$7–8/day)**; `make aws-sleep` scales llama-server to 0 overnight, `make aws-wake` brings it back (cold start ~2 min).
 - **Teardown:** `make aws-destroy` (the model bucket is outside the stack and stays).
 - **During operation:** `make aws-switch NAME=read_only VALUE=true` (or `banner`, `pause_background`, `v1_open`, `brownout`) takes effect within 10 s; `make aws-redrive` moves dead-lettered jobs back once their cause is fixed.
+- **Recovery:** the table has point-in-time recovery. `aws dynamodb restore-table-to-point-in-time --source-table-name <TableName> --target-table-name <new> --restore-date-time <time>`, then `make aws-deploy STACK_ARGS="-c table_name=<new>"` points the stack at the restored table. `make aws-preflight` also suggests turning on versioning for the model bucket.
+- **Optional small model on AWS:** `aws s3 cp models/Qwen3.5-0.8B-Q4_K_M.gguf s3://$MODEL_BUCKET/models/` once, then deploy with `STACK_ARGS="-c background_model=true"` (+1 vCPU task, ~$0.04/h; run `make aws-preflight` with `BACKGROUND_MODEL=true` for the quota).
 - **Choices made for the first deploy:** OpenSearch on (`-c search=false` turns it off), self sign-up with an email code (`-c self_signup=false` = only users we create), deploys without downtime (two gateways, and two llama tasks, for a few minutes: the Fargate vCPU quota must be at least 9.25), ARM64 first.
+
+**Roadmap after the first deploy** (in this order; details in [docs/DESIGN.md](docs/DESIGN.md#roadmap)):
+1. **B: tune from measurements.** Queue size from the measured seconds per request, the brownout steps switched on automatically as the queue fills, service-level alarms (time to first token p95, 429 rate, a hung llama), a WAF rate limit on keyless `/v1/chat` (or `V1_OPEN_CIDRS`), scheduled scale-down at night.
+2. **C: a stateless gateway.** Move admission control (slots, priorities, long-prompt lane) into a sidecar next to llama-server, so two gateways in two AZs are safe.
+3. **After C: autoscaling inference on queue depth.** With admission next to each llama task, a second task counts its own slots; scale out on sustained `RequestsQueued`, scale in when idle. This is the course's Break E (scale-out lag): a new task needs ~2 min to load the model, so it helps sustained load, not spikes.
 
 Details and the hosting comparison are in [docs/DESIGN.md](docs/DESIGN.md#aws-phase-3-after-local-sign-off).

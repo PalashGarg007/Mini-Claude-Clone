@@ -36,6 +36,9 @@ DEFAULT_SYSTEM_PROMPT = (
 class Settings:
     # llama-server (only llm_client.py talks to it)
     inference_url: str = field(default_factory=lambda: _env("INFERENCE_URL", "http://localhost:8080"))
+    # optional small model (Qwen3.5-0.8B) for titles and summaries: they never take a main slot
+    background_inference_url: str = field(default_factory=lambda: _env("BACKGROUND_INFERENCE_URL", ""))
+    background_slots: int = field(default_factory=lambda: _int("BACKGROUND_SLOTS", 2))
     slots: int = field(default_factory=lambda: _int("INFERENCE_SLOTS", 4))
     ctx_per_slot: int = field(default_factory=lambda: _int("CTX_PER_SLOT", 4096))
     connect_timeout_s: float = field(default_factory=lambda: _float("CONNECT_TIMEOUT_S", 2.0))
@@ -63,6 +66,8 @@ class Settings:
     knowledge_max_tokens: int = field(default_factory=lambda: _int("KNOWLEDGE_MAX_TOKENS", 800))
     knowledge_top_k: int = field(default_factory=lambda: _int("KNOWLEDGE_TOP_K", 3))
     ping_interval_s: float = field(default_factory=lambda: _float("PING_INTERVAL_S", 15.0))
+    # a dropped chat stream keeps generating this long, so the client can reconnect (0 = cancel at once)
+    stream_resume_grace_s: float = field(default_factory=lambda: _float("STREAM_RESUME_GRACE_S", 10.0))
     switches_poll_s: float = field(default_factory=lambda: _float("SWITCHES_POLL_S", 10.0))       # runtime switches
     brownout_max_tokens: int = field(default_factory=lambda: _int("BROWNOUT_MAX_TOKENS", 256))
     json_heartbeat_s: float = field(default_factory=lambda: _float("JSON_HEARTBEAT_S", 5.0))
@@ -145,6 +150,12 @@ class Settings:
     # worker
     gateway_url: str = field(default_factory=lambda: _env("GATEWAY_URL", "http://localhost:8000"))
     title_max_tokens: int = field(default_factory=lambda: _int("TITLE_MAX_TOKENS", 16))
+    # conversation summarizer: when a chat no longer fits, the worker summarizes what fell out
+    summaries_enabled: bool = field(default_factory=lambda: _bool("SUMMARIES_ENABLED", True))
+    summary_max_tokens: int = field(default_factory=lambda: _int("SUMMARY_MAX_TOKENS", 200))
+    summary_input_tokens: int = field(default_factory=lambda: _int("SUMMARY_INPUT_TOKENS", 1800))
+    summary_min_new: int = field(default_factory=lambda: _int("SUMMARY_MIN_NEW", 6))
+    max_open_jobs: int = field(default_factory=lambda: _int("MAX_OPEN_JOBS", 20))        # per /v1 principal
     outbox_stale_s: float = field(default_factory=lambda: _float("OUTBOX_STALE_S", 300))     # re-publish after
     outbox_max_attempts: int = field(default_factory=lambda: _int("OUTBOX_MAX_ATTEMPTS", 5))
     sweep_interval_s: float = field(default_factory=lambda: _float("SWEEP_INTERVAL_S", 60))

@@ -30,7 +30,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from claude_common.config import Settings
 
-from . import routes_chat, routes_internal, routes_knowledge, routes_projects, routes_v1
+from . import routes_chat, routes_export, routes_internal, routes_knowledge, routes_projects, routes_v1
 from .state import build_state, log
 
 # Only the browser's paths come through CloudFront; the TAs load-test the ALB directly
@@ -76,6 +76,14 @@ async def lifespan(app: FastAPI):
     if st.llm.sim.enabled:
         log(event="WARNING_sim_faults_on", detail="SIM_* fault injection is active: local AWS simulation only")
     yield
+    # answers whose reader is gone still run as tasks: give them a moment, then stop and save them
+    runs = [r.task for r in list(st.runs.values()) if getattr(r, "task", None) is not None]
+    if runs:
+        _, pending = await asyncio.wait(runs, timeout=10)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending, timeout=5)
     poller.cancel()
     switch_poller.cancel()
     await http.aclose()
@@ -151,4 +159,5 @@ app.include_router(routes_v1.router)
 app.include_router(routes_chat.router)
 app.include_router(routes_projects.router)
 app.include_router(routes_knowledge.router)
+app.include_router(routes_export.router)
 app.include_router(routes_internal.router)

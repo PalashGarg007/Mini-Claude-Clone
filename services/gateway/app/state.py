@@ -46,6 +46,12 @@ class State:
         self.llama_up = False
         self.admission = Admission(settings.slots, settings.max_queue, settings.long_prompt_lanes,
                                    deferred_fn=lambda: self.llama_deferred)
+        # small background model: its own client and its own admission (its own slots)
+        self.bg_llm = (LlmClient(settings.background_inference_url, http, settings.connect_timeout_s,
+                                 settings.first_token_timeout_s, settings.inter_token_timeout_s)
+                       if settings.background_inference_url else None)
+        self.bg_admission = Admission(settings.background_slots, 8, 1) if self.bg_llm else None
+        self.bg_up = False
         self.safety = make_safety_filter(settings.safety_mode, settings.safety_secret)
         self.api_keys = parse_api_keys(settings.api_keys)
         self.v1_methods = methods(settings.v1_auth)
@@ -54,10 +60,12 @@ class State:
         self.emf = M.Emf(settings.emit_emf, settings.metric_namespace)
         self.active: Dict[str, asyncio.Queue] = {}    # chat_id -> control queue (Stop button)
         self.draining = False                         # SIGTERM: finish open streams, take no new work
+        self.runs: Dict[str, object] = {}             # chat_id -> AnswerRun (resumable answers)
         self.switches = dict(SW.DEFAULTS)             # runtime switches (claude_common/switches.py)
         self.knowledge = IndexCache(8)                # project_id -> BM25 index of its files
         self._knowledge_header_tokens: Optional[int] = None
         self._system_tokens: Optional[int] = None
+        self._summary_header_tokens: Optional[int] = None
 
     @property
     def system_prompt(self) -> str:
@@ -94,12 +102,23 @@ class State:
             self._system_tokens = await self.llm.tokenize(self.system_prompt)
         return self._system_tokens
 
+    async def summary_header_tokens(self) -> int:
+        if self._summary_header_tokens is None:
+            from claude_common.context import SUMMARY_HEADER
+            self._summary_header_tokens = await self.llm.tokenize(SUMMARY_HEADER)
+        return self._summary_header_tokens
+
     async def poll_metrics(self) -> None:
         """llama-server /metrics -> Prometheus gauges, the admission guard, and EMF."""
         last_emf = 0.0
         while True:
             try:
                 self.llama_up = (await self.llm.health()) == 200
+                if self.bg_llm is not None:
+                    try:
+                        self.bg_up = (await self.bg_llm.health()) == 200
+                    except httpx.HTTPError:
+                        self.bg_up = False
                 M.LLAMA_UP.set(1 if self.llama_up else 0)
                 if self.llama_up:
                     prom = await self.llm.metrics()

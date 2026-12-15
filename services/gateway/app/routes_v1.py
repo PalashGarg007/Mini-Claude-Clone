@@ -25,7 +25,7 @@ from typing import List
 
 import anyio
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -34,7 +34,7 @@ from claude_common.context import TEMPLATE_OVERHEAD, clamp_max_tokens
 from claude_common.llm_client import LlmError
 
 from .core import HEARTBEAT, GenRequest, Stats, generate, with_heartbeat
-from .guards import record, refund_output, rejected, take_limits
+from .guards import record, refund_output, rejected, take_limits, too_many
 from .state import get_state, log, v1_principal
 
 router = APIRouter()
@@ -52,21 +52,51 @@ class ChatRequest(BaseModel):
     user_id: str = "anonymous"
 
 
+# ---------------------------------------------------------------------- async jobs
+# Queue-based load leveling: a caller that does not need the answer NOW submits it and polls.
+# The worker runs jobs at BACKGROUND priority through the same admission control, only when a
+# slot is free (capacity first, then receive), so jobs soak up idle capacity and never make an
+# interactive user wait. No connection is held open, so no proxy timeout applies.
+@router.post("/v1/jobs", status_code=202)
+async def submit_job(req: ChatRequest, request: Request, principal: str = Depends(v1_principal)):
+    st = get_state(request)
+    checked = await _validate(st, req, principal)
+    if isinstance(checked, JSONResponse):
+        return checked
+    msgs, max_tokens, prompt_tokens = checked
+    if await st.store.count_open_jobs(principal) >= st.s.max_open_jobs:
+        raise too_many("open_jobs", 30, "at most {} queued or running jobs per caller".format(st.s.max_open_jobs))
+    await take_limits(st, principal, prompt_tokens, max_tokens, v1=True)
+    job = await st.store.put_job(principal, {"messages": msgs, "max_tokens": max_tokens, "user_id": req.user_id})
+    await st.publish_tracked("job.submitted", principal=principal, job_id=job["job_id"])   # must not be lost
+    log(event="job_submitted", principal=principal, job_id=job["job_id"], prompt_tokens=prompt_tokens)
+    url = "/v1/jobs/" + job["job_id"]
+    return JSONResponse(dict(job, poll=url), status_code=202, headers={"Location": url, "Retry-After": "5"})
+
+
+@router.get("/v1/jobs/{job_id}")
+async def get_job(job_id: str, request: Request, principal: str = Depends(v1_principal)):
+    st = get_state(request)
+    job = await st.store.get_job(principal, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    job.pop("request", None)
+    headers = {"Retry-After": "5"} if job["status"] in ("queued", "running") else {}
+    return JSONResponse(job, headers=headers)
+
+
 def _sse(obj: dict) -> str:
     return "data: {}\n\n".format(json.dumps(obj))
 
 
-@router.post("/v1/chat")
-async def v1_chat(req: ChatRequest, request: Request, principal: str = Depends(v1_principal)):
-    st = get_state(request)
+async def _validate(st, req: ChatRequest, principal: str):
+    """(messages, max_tokens, prompt_tokens), or the error response: shared by /v1/chat and /v1/jobs."""
     msgs = [m.model_dump() for m in req.messages]
-
     reason = st.safety.check_input(msgs)
     if reason:
         record(st, "v1", Stats(), "blocked")
         log(event="safety_block", stage="input", principal=principal, label=req.user_id, reason=reason)
         return JSONResponse({"error": "blocked", "reason": reason}, status_code=400)
-
     max_tokens = clamp_max_tokens(req.max_tokens, req.max_tokens, st.s.max_tokens_cap)
     prompt_tokens = await st.system_tokens() + TEMPLATE_OVERHEAD * (len(msgs) + 2)
     prompt_tokens += await st.llm.tokenize("\n".join(m["content"] for m in msgs))
@@ -74,6 +104,16 @@ async def v1_chat(req: ChatRequest, request: Request, principal: str = Depends(v
         return JSONResponse({"error": "too_large", "detail": "prompt ({} tokens) + max_tokens ({}) exceeds the {}-token "
                              "context of one slot".format(prompt_tokens, max_tokens, st.s.ctx_per_slot),
                              "prompt_tokens": prompt_tokens}, status_code=413)
+    return msgs, max_tokens, prompt_tokens
+
+
+@router.post("/v1/chat")
+async def v1_chat(req: ChatRequest, request: Request, principal: str = Depends(v1_principal)):
+    st = get_state(request)
+    checked = await _validate(st, req, principal)
+    if isinstance(checked, JSONResponse):
+        return checked
+    msgs, max_tokens, prompt_tokens = checked
 
     await take_limits(st, principal, prompt_tokens, max_tokens, v1=True)
     gr = GenRequest(route="v1", principal=principal, max_tokens=max_tokens, prompt_tokens=prompt_tokens,

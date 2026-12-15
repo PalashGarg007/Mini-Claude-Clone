@@ -76,16 +76,26 @@ class ClaudeCloneStack(Stack):
         namespace = sd.PrivateDnsNamespace(self, "Namespace", name=task_env.NAMESPACE, vpc=vpc)
 
         # ------------------------------------------------------------ data
-        table = ddb.Table(
-            self, "Table", partition_key=ddb.Attribute(name="PK", type=ddb.AttributeType.STRING),
-            sort_key=ddb.Attribute(name="SK", type=ddb.AttributeType.STRING),
-            billing_mode=ddb.BillingMode.PAY_PER_REQUEST, time_to_live_attribute="ttl",
-            removal_policy=RemovalPolicy.DESTROY)
-        for gsi in ("GSI1", "GSI2"):              # = claude_common.store.create_table (test_stack checks)
-            table.add_global_secondary_index(
-                index_name=gsi, partition_key=ddb.Attribute(name=gsi + "PK", type=ddb.AttributeType.STRING),
-                sort_key=ddb.Attribute(name=gsi + "SK", type=ddb.AttributeType.STRING),
-                projection_type=ddb.ProjectionType.ALL)
+        if ctx["table_name"]:
+            # recovery: use a table restored with PITR (`aws dynamodb restore-table-to-point-in-time
+            # --target-table-name ...`) instead of creating one; the stack does not own (or delete) it
+            table = ddb.Table.from_table_attributes(self, "Table", table_name=ctx["table_name"],
+                                                    global_indexes=["GSI1", "GSI2"])
+        else:
+            table = ddb.Table(
+                self, "Table", partition_key=ddb.Attribute(name="PK", type=ddb.AttributeType.STRING),
+                sort_key=ddb.Attribute(name="SK", type=ddb.AttributeType.STRING),
+                billing_mode=ddb.BillingMode.PAY_PER_REQUEST, time_to_live_attribute="ttl",
+                # continuous backups: restore to any second of the last 35 days (cents per month here);
+                # deleting the table still leaves a 35-day system backup
+                point_in_time_recovery_specification=ddb.PointInTimeRecoverySpecification(
+                    point_in_time_recovery_enabled=True),
+                removal_policy=RemovalPolicy.DESTROY)
+            for gsi in ("GSI1", "GSI2"):              # = claude_common.store.create_table (test_stack checks)
+                table.add_global_secondary_index(
+                    index_name=gsi, partition_key=ddb.Attribute(name=gsi + "PK", type=ddb.AttributeType.STRING),
+                    sort_key=ddb.Attribute(name=gsi + "SK", type=ddb.AttributeType.STRING),
+                    projection_type=ddb.ProjectionType.ALL)
 
         def queue_with_dlq(name: str, max_receive: int):
             dlq = sqs.Queue(self, name + "Dlq", retention_period=Duration.days(14),
@@ -170,40 +180,59 @@ class ClaudeCloneStack(Stack):
                 exclude=["web", "**/__pycache__", "**/*.pyc", "inference"])
 
         # ------------------------------------------------------------ inference (llama-server)
-        inf_task = ecs.FargateTaskDefinition(self, "InferenceTask", cpu=n("inference_cpu"),
-                                             memory_limit_mib=n("inference_memory"), runtime_platform=runtime(arm))
-        inf_task.add_volume(name="models")
         model_bucket = s3.Bucket.from_bucket_name(self, "ModelBucket", ctx["model_bucket"])
-        model_bucket.grant_read(inf_task.task_role, ctx["model_key"])
-        fetcher = inf_task.add_container(
-            "model_fetcher", essential=False,
-            image=ecs.ContainerImage.from_asset(str(SERVICES / "model_fetcher"), build_args={"PY_PLATFORM": "linux/arm64" if arm else "linux/amd64"},
-                                                platform=platform if arm else ecr_assets.Platform.LINUX_AMD64),
-            environment={"MODEL_BUCKET": ctx["model_bucket"], "MODEL_KEY": ctx["model_key"], "MODEL_PATH": "/models/model.gguf"},
-            logging=ecs.LogDrivers.aws_logs(stream_prefix="model_fetcher", log_retention=log_retention))
-        fetcher.add_mount_points(ecs.MountPoint(container_path="/models", source_volume="models", read_only=False))
-        server = inf_task.add_container(
-            "llama", image=ecs.ContainerImage.from_asset(
-                str(SERVICES / "inference"), build_args={"LLAMA_PLATFORM": "linux/arm64" if arm else "linux/amd64"},
-                platform=platform if arm else ecr_assets.Platform.LINUX_AMD64),
-            environment=task_env.inference_env(ctx),
-            port_mappings=[ecs.PortMapping(container_port=task_env.INFERENCE_PORT, name="llama")],
-            health_check=ecs.HealthCheck(command=["CMD-SHELL", "curl -fsS http://localhost:{}/health || exit 1".format(task_env.INFERENCE_PORT)],
-                                         interval=Duration.seconds(15), timeout=Duration.seconds(5), retries=4,
-                                         start_period=Duration.seconds(min(300, n("health_grace_s")))),
-            stop_timeout=Duration.seconds(120),          # entrypoint drains busy slots before llama exits
-            logging=ecs.LogDrivers.aws_logs(stream_prefix="llama", log_retention=log_retention))
-        server.add_mount_points(ecs.MountPoint(container_path="/models", source_volume="models", read_only=True))
-        server.add_container_dependencies(ecs.ContainerDependency(container=fetcher, condition=ecs.ContainerDependencyCondition.SUCCESS))
-        inf_service = ecs.FargateService(
-            self, "InferenceService", cluster=cluster, task_definition=inf_task, desired_count=n("inference_count"),
-            security_groups=[inf_sg], vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
-            # no downtime: the new llama task loads the model before the old one stops (a few
-            # minutes at +$0.16/h; needs a Fargate quota of ~9.25 vCPU). The old one drains first.
-            min_healthy_percent=100, max_healthy_percent=200,
-            circuit_breaker=ecs.DeploymentCircuitBreaker(rollback=True),   # fail in minutes, not 3 hours
-            cloud_map_options=ecs.CloudMapOptions(name="inference", cloud_map_namespace=namespace,
-                                                  dns_record_type=sd.DnsRecordType.A, dns_ttl=Duration.seconds(10)))
+
+        def llama_service(prefix: str, names: tuple, cpu: int, memory: int, key: str, env: dict, count: int,
+                          sg, dns_name: str, is_arm: bool):
+            """A llama-server task: model_fetcher (S3 -> /models, must exit 0), then llama-server
+            (health check, drains busy slots on SIGTERM), reached only through Cloud Map."""
+            fetch_name, llama_name = names
+            task = ecs.FargateTaskDefinition(self, prefix + "Task", cpu=cpu, memory_limit_mib=memory,
+                                             runtime_platform=runtime(is_arm))
+            task.add_volume(name="models")
+            model_bucket.grant_read(task.task_role, key)
+            plat = platform if is_arm else ecr_assets.Platform.LINUX_AMD64
+            arch = "linux/arm64" if is_arm else "linux/amd64"
+            fetcher = task.add_container(
+                fetch_name, essential=False,
+                image=ecs.ContainerImage.from_asset(str(SERVICES / "model_fetcher"), build_args={"PY_PLATFORM": arch},
+                                                    platform=plat),
+                environment={"MODEL_BUCKET": ctx["model_bucket"], "MODEL_KEY": key, "MODEL_PATH": "/models/model.gguf"},
+                logging=ecs.LogDrivers.aws_logs(stream_prefix=fetch_name, log_retention=log_retention))
+            fetcher.add_mount_points(ecs.MountPoint(container_path="/models", source_volume="models", read_only=False))
+            server = task.add_container(
+                llama_name, image=ecs.ContainerImage.from_asset(str(SERVICES / "inference"),
+                                                                build_args={"LLAMA_PLATFORM": arch}, platform=plat),
+                environment=env,
+                port_mappings=[ecs.PortMapping(container_port=task_env.INFERENCE_PORT, name=llama_name.replace("_", "-"))],
+                health_check=ecs.HealthCheck(command=["CMD-SHELL", "curl -fsS http://localhost:{}/health || exit 1".format(task_env.INFERENCE_PORT)],
+                                             interval=Duration.seconds(15), timeout=Duration.seconds(5), retries=4,
+                                             start_period=Duration.seconds(min(300, n("health_grace_s")))),
+                stop_timeout=Duration.seconds(120),          # entrypoint drains busy slots before llama exits
+                logging=ecs.LogDrivers.aws_logs(stream_prefix=llama_name, log_retention=log_retention))
+            server.add_mount_points(ecs.MountPoint(container_path="/models", source_volume="models", read_only=True))
+            server.add_container_dependencies(ecs.ContainerDependency(container=fetcher, condition=ecs.ContainerDependencyCondition.SUCCESS))
+            return ecs.FargateService(
+                self, prefix + "Service", cluster=cluster, task_definition=task, desired_count=count,
+                security_groups=[sg], vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+                # no downtime: the new llama task loads the model before the old one stops (a few
+                # minutes at +$0.16/h; needs a Fargate quota of ~9.25 vCPU). The old one drains first.
+                min_healthy_percent=100, max_healthy_percent=200,
+                circuit_breaker=ecs.DeploymentCircuitBreaker(rollback=True),   # fail in minutes, not 3 hours
+                cloud_map_options=ecs.CloudMapOptions(name=dns_name, cloud_map_namespace=namespace,
+                                                      dns_record_type=sd.DnsRecordType.A, dns_ttl=Duration.seconds(10)))
+
+        inf_service = llama_service("Inference", ("model_fetcher", "llama"), n("inference_cpu"), n("inference_memory"),
+                                    ctx["model_key"], task_env.inference_env(ctx), n("inference_count"), inf_sg,
+                                    "inference", arm)
+        small_service = None
+        if ctx["background_model"] == "true":
+            # small model for titles and summaries (Qwen3.5-0.8B): background work never takes a main slot
+            small_sg = ec2.SecurityGroup(self, "SmallInferenceSg", vpc=vpc, description="small llama-server")
+            small_sg.add_ingress_rule(gw_sg, ec2.Port.tcp(task_env.INFERENCE_PORT), "only the gateway reaches it")
+            small_service = llama_service("SmallInference", ("small_model_fetcher", "llama_small"), n("background_cpu"),
+                                          n("background_memory"), ctx["background_model_key"],
+                                          task_env.small_inference_env(ctx), 1, small_sg, "inference-small", True)
 
         # ------------------------------------------------------------ gateway
         gw_env = task_env.gateway_env(
@@ -239,7 +268,8 @@ class ClaudeCloneStack(Stack):
         worker_task.add_container(
             "worker", image=py_image("worker/Dockerfile"),
             environment=task_env.worker_env(table=table.table_name, queue_url=events_q.queue_url,
-                                            title_queue_url=titles_q.queue_url, search_endpoint=search_endpoint),
+                                            title_queue_url=titles_q.queue_url, search_endpoint=search_endpoint,
+                                            ctx=ctx),
             secrets={"INTERNAL_TOKEN": ecs.Secret.from_secrets_manager(internal_token)},
             logging=ecs.LogDrivers.aws_logs(stream_prefix="worker", log_retention=log_retention))
         table.grant_read_write_data(worker_task.task_role)
@@ -340,6 +370,8 @@ class ClaudeCloneStack(Stack):
         CfnOutput(self, "OAuthTokenUrl", value=domain.base_url() + "/oauth2/token")
         CfnOutput(self, "OAuthScope", value="{}/{}".format(RESOURCE_SERVER, SCOPE))
         CfnOutput(self, "WorkerServiceName", value=worker_service.service_name)
+        if small_service is not None:
+            CfnOutput(self, "SmallInferenceServiceName", value=small_service.service_name)
         CfnOutput(self, "TableName", value=table.table_name)            # make aws-switch
         CfnOutput(self, "EventsDlqArn", value=events_dlq.queue_arn)     # make aws-redrive
         CfnOutput(self, "TitlesDlqArn", value=titles_dlq.queue_arn)

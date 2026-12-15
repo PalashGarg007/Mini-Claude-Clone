@@ -87,6 +87,15 @@ PROJECT_HEADER = ("\n\nProject instructions. The user wrote these for every chat
                   "follow them unless they conflict with the rules above:\n")
 
 
+SUMMARY_HEADER = ("\n\nSummary of the earlier part of this conversation (written automatically, it may be "
+                  "incomplete; the newest messages follow in full):\n")
+
+
+def summary_block(summary: str) -> str:
+    summary = (summary or "").strip()
+    return SUMMARY_HEADER + summary if summary else ""
+
+
 def project_block(instructions: str) -> str:
     """What a project adds to the system prompt (its tokens are counted once, when saved)."""
     instructions = (instructions or "").strip()

@@ -191,6 +191,8 @@ function T-help {
         @('aws-wake',       'scale llama-server back to 1'),
         @('aws-redrive',    'move dead-lettered jobs back to their queues'),
         @('switch',         'runtime switches (NAME=... VALUE=...; no NAME = show)'),
+        @('download-small-model', 'fetch Qwen3.5-0.8B (~0.53 GB) for background work'),
+        @('up-small',       'everything + the small background model'),
         @('aws-switch',     'runtime switches on AWS (your credentials)'),
         @('aws-destroy',    'delete the stack (the model bucket stays)'),
         @('apikey',         'print the local /v1/chat API key'),
@@ -309,6 +311,24 @@ function T-aws-deploy  { Need-Venv; Need-Bucket; Cdk (@('deploy', '--require-app
 function T-aws-smoke   { Need-Venv; Exec $Py @('scripts\aws_smoke.py', '--test-user') }
 function T-aws-sleep   { Exec 'aws' @('ecs', 'update-service', '--cluster', (Stack-Out 'ClusterName'), '--service', (Stack-Out 'InferenceServiceName'), '--desired-count', '0', '--query', 'service.desiredCount') }
 function T-aws-wake    { Exec 'aws' @('ecs', 'update-service', '--cluster', (Stack-Out 'ClusterName'), '--service', (Stack-Out 'InferenceServiceName'), '--desired-count', '1', '--query', 'service.desiredCount') }
+function T-download-small-model {
+    $dir = Get-Var 'MODEL_DIR' '.\models'; $file = Get-Var 'MODEL_SMALL_FILE' 'Qwen3.5-0.8B-Q4_K_M.gguf'
+    $repo = Get-Var 'MODEL_SMALL_REPO' 'unsloth/Qwen3.5-0.8B-GGUF'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $dest = Join-Path $dir $file
+    if (Test-Path $dest) { Write-Host "model present: $dest"; return }
+    Write-Host "downloading $file (~0.53 GB)"
+    Invoke-WebRequest "https://huggingface.co/$repo/resolve/main/$file" -OutFile "$dest.part" -UseBasicParsing
+    Move-Item "$dest.part" $dest
+}
+function T-up-small {
+    $dest = Join-Path (Get-Var 'MODEL_DIR' '.\models') (Get-Var 'MODEL_SMALL_FILE' 'Qwen3.5-0.8B-Q4_K_M.gguf')
+    if (-not (Test-Path $dest)) { throw 'run .\make.ps1 download-small-model first' }
+    With-Env @{ SEARCH_URL = 'http://opensearch:9200'; BACKGROUND_INFERENCE_URL = 'http://llama-small:8080' } {
+        Compose ($Profiles + @('--profile', 'small', 'up', '-d', '--build'))
+    }
+    Wait-Ready
+}
 function T-switch {
     $a = @('exec', '-T', 'gateway', 'python3', '-m', 'claude_common.switches')
     if (Get-Var 'NAME') { $a += @('set', (Get-Var 'NAME'), (Get-Var 'VALUE')) } else { $a += 'show' }

@@ -37,7 +37,7 @@
   {
     "check": "stream an answer through the front door",
     "ok": true,
-    "detail": "23 deltas, 0 pings, 0.7 s"
+    "detail": "26 deltas, 0 pings, 0.7 s"
   },
   {
     "check": "auto title (SQS -> worker -> gateway)",
@@ -57,7 +57,7 @@
   {
     "check": "closing the stream frees the llama slot",
     "ok": true,
-    "detail": "1.0 s"
+    "detail": "10.1 s"
   },
   {
     "check": "deletes (project chats removed by the worker)",

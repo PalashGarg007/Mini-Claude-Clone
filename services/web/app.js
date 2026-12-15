@@ -11,7 +11,7 @@ const state = {
   config: null, token: null, username: null, refreshToken: null,
   chats: [], current: null, messages: [], streaming: null, searchTimer: null, usage: null,
   projects: [], project: null, projectChats: [], instrMax: 500,   // project = the open project page
-  files: [], fileLimits: null, hasMore: false,       // hasMore: the chat has earlier messages not loaded yet
+  files: [], fileLimits: null, hasMore: false, summary: null,       // hasMore: the chat has earlier messages not loaded yet
 };
 
 // ------------------------------------------------------------------ API
@@ -198,8 +198,9 @@ function chatItem(chat, snippetHtml, { showProject = true, date = false } = {}) 
   menu.className = "menu";
   const ren = iconButton("✎", "Rename", () => renameChat(chat));
   const mov = iconButton("⇄", "Move to project", () => moveChat(chat));
+  const exp = iconButton("⤓", "Export", () => exportChat(chat));
   const del = iconButton("🗑", "Delete", () => deleteChat(chat));
-  menu.append(ren, mov, del);
+  menu.append(ren, mov, exp, del);
   row.prepend(open);
   row.append(menu);
   return row;
@@ -233,6 +234,7 @@ async function openChat(chatId) {
   state.current = data.chat;
   state.messages = data.messages;
   state.hasMore = !!data.has_more;
+  state.summary = data.summary || null;
   state.project = null;
   $("#search").value = "";
   renderChatList(); renderMessages(); refreshUsage();
@@ -334,6 +336,37 @@ async function renameChat(chat) {
   await loadChats(); renderTitle(); await refreshProjectView();
 }
 
+// ------------------------------------------------------------------ export
+// The download needs the Authorization header, so it is fetched and saved from a blob
+// (a plain <a href> cannot carry the token).
+async function download(path, fallbackName) {
+  const res = await api(path);
+  if (!res.ok) throw await httpError(res);
+  const blob = await res.blob();
+  const name = ((res.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/) || [])[1] || fallbackName;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+async function exportChat(chat) {
+  await modal({
+    title: "Export chat", confirm: "Download", message: "“" + chat.title + "”",
+    fields: [{ name: "format", label: "Format", type: "select", value: "md",
+               options: [["md", "Markdown (.md): easy to read"], ["json", "JSON (.json): every field, for other tools"]] }],
+    onSubmit: ({ format }) => download("/api/chats/" + chat.chat_id + "/export?format=" + format, "chat." + format),
+  });
+}
+
+async function exportAccount() {
+  await modal({
+    title: "Export your data", confirm: "Download",
+    message: "One JSON file with every chat (all messages) and every project (instructions and file text).",
+    onSubmit: () => download("/api/export", "mini-claude-export.json"),
+  });
+}
+
 async function deleteChat(chat) {
   const ok = await modal({
     title: "Delete chat?", confirm: "Delete", danger: true,
@@ -359,7 +392,7 @@ async function loadEarlier() {
 
 function newChat() {
   if (state.streaming) stopGeneration();
-  state.current = null; state.messages = []; state.project = null; state.hasMore = false;
+  state.current = null; state.messages = []; state.project = null; state.hasMore = false; state.summary = null;
   renderChatList(); renderMessages(); refreshUsage();
   $("#input").focus();
 }
@@ -587,6 +620,18 @@ function renderMessages() {
   box.querySelectorAll(".msg, .notice").forEach((n) => n.remove());
   $("#empty").hidden = state.messages.length > 0 || !!state.streaming;
   const lastAssistant = [...state.messages].reverse().find((m) => m.role === "assistant");
+  if (state.summary && state.current) {               // what the model gets instead of the trimmed turns
+    const d = document.createElement("details");
+    d.className = "notice summary-note";
+    const sm = document.createElement("summary");
+    sm.textContent = "Earlier messages, summarized for the model";
+    const p = document.createElement("p");
+    p.textContent = state.summary.text;
+    const small = document.createElement("span");
+    small.className = "muted small"; small.textContent = "Written automatically by the model; it may miss details.";
+    d.append(sm, p, small);
+    box.appendChild(d);
+  }
   if (state.hasMore && state.current) {
     const b = document.createElement("button");
     b.type = "button"; b.className = "btn btn-small notice earlier"; b.textContent = "Show earlier messages";
@@ -727,17 +772,22 @@ async function send({ regenerate = false, text = null, attempt = 0, clientMsgId 
       if (err.status === 429 || err.status === 503) retry = { after: err.retryAfter || 3, reason: err.message };
       else throw err;
     } else {
-      let pending = false;
+      let pending = false, deltas = 0, gotDone = false, metaSeen = false;
       const paint = () => { pending = false; body.innerHTML = markdown(assistant.content); body.classList.add("cursor"); scrollDown(); };
-      for await (const ev of sseEvents(res)) {
+      const consume = async (r) => { for await (const ev of sseEvents(r)) handle(ev); };
+      const handle = (ev) => {
         if (ev.type === "meta") {
+          if (metaSeen) return;                            // sent again on resume
+          metaSeen = true;
           if (ev.dropped > 0) notice(ev.dropped + " earlier message" + (ev.dropped > 1 ? "s are" : " is") + " not in the model's context window.");
           else if (ev.older) notice("Earlier messages are not in the model's context window.");
+          if (ev.summary) notice("The model sees an automatic summary of the earlier messages.");
           const um = state.messages.find((m) => m.message_id === "pending-" + id);
           if (um && ev.user_message_id) um.message_id = ev.user_message_id;
           if (ev.sources && ev.sources.length) node.insertBefore(sourcesRow(ev.sources), node.querySelector(".meta-row"));
           refreshUsage();                                  // limits were just charged for this answer
         } else if (ev.type === "delta") {
+          deltas = ev.resumed ? ev.upto : deltas + 1;      // the missed text block covers `upto` server deltas
           assistant.content += ev.text;
           if (!pending) { pending = true; requestAnimationFrame(paint); }
         } else if (ev.type === "error") {
@@ -747,9 +797,22 @@ async function send({ regenerate = false, text = null, attempt = 0, clientMsgId 
             banner(errorText(ev), "error", ev.retryable ? { label: "Retry", fn: () => send({ regenerate: true }) } : null);
           }
         } else if (ev.type === "done") {
+          gotDone = true;
           finalMsg = ev.message;
         }
+      };
+      try { await consume(res); } catch (e) { if (e.name === "AbortError") throw e; }
+      // The connection dropped before "done" (network blip, sleep, proxy): the answer keeps
+      // generating on the server for a few seconds, so reconnect and pick up where we left off.
+      for (let k = 0; k < 3 && !gotDone && !controller.signal.aborted; k++) {
+        await new Promise((r) => setTimeout(r, 800 * 2 ** k));
+        try {
+          const r = await api("/api/chats/" + chatId + "/stream?after=" + deltas, { signal: controller.signal });
+          if (r.status === 404) break;                     // finished (or given up) meanwhile: reload below
+          if (r.ok) await consume(r);
+        } catch (e) { if (e.name === "AbortError") throw e; }
       }
+      if (!gotDone && !controller.signal.aborted) banner("The connection was lost. The answer was saved as far as it got.", "error");
     }
   } catch (e) {
     if (e.name !== "AbortError") banner(e.reason === "quota" ? quotaText(e.resetAt) : (e.message || "Request failed"), "error");
@@ -772,7 +835,7 @@ async function send({ regenerate = false, text = null, attempt = 0, clientMsgId 
   if (retry) banner("The model is still busy. Please try again in a minute.", "error");
   try {
     const data = await json("/api/chats/" + chatId);   // the server is the source of truth
-    if (state.current && state.current.chat_id === chatId) { state.current = data.chat; state.messages = data.messages; state.hasMore = !!data.has_more; renderMessages(); }
+    if (state.current && state.current.chat_id === chatId) { state.current = data.chat; state.messages = data.messages; state.hasMore = !!data.has_more; state.summary = data.summary || null; renderMessages(); }
   } catch (_) {
     if (finalMsg) { state.messages.push(finalMsg); renderMessages(); }
   }
@@ -954,6 +1017,7 @@ async function init() {
   $("#stop").addEventListener("click", stopGeneration);
   $("#new-chat").addEventListener("click", newChat);
   $("#logout").addEventListener("click", logout);
+  $("#export-all").addEventListener("click", exportAccount);
   $("#search").addEventListener("input", onSearch);
   $("#login-form").addEventListener("submit", submitLogin);
   $("#signup").addEventListener("click", signup);

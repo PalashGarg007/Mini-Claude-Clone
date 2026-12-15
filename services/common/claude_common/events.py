@@ -33,7 +33,8 @@ def make_sqs(region: str, endpoint: str = ""):
     return boto3.client("sqs", **kwargs)
 
 
-TITLE_EVENTS = ("chat.created",)
+# model work: needs a llama slot, so the worker only receives it when there is capacity
+TITLE_EVENTS = ("chat.created", "job.submitted", "chat.summarize")
 
 
 class EventPublisher:

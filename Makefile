@@ -8,6 +8,8 @@ export
 MODEL_DIR  ?= ./models
 MODEL_FILE ?= Qwen3.5-2B-Q4_K_M.gguf
 MODEL_REPO ?= unsloth/Qwen3.5-2B-GGUF
+MODEL_SMALL_FILE ?= Qwen3.5-0.8B-Q4_K_M.gguf
+MODEL_SMALL_REPO ?= unsloth/Qwen3.5-0.8B-GGUF
 PY         := .venv/bin/python
 KEY        := $(shell printf "%s" "$(API_KEYS)" | cut -d, -f1 | cut -d: -f1)
 OAUTH_ID   := $(shell printf "%s" "$(OAUTH_CLIENTS)" | cut -d, -f1 | cut -d: -f1)
@@ -50,6 +52,19 @@ up-all:  ## core + OpenSearch + Prometheus/Grafana
 	SEARCH_URL=http://opensearch:9200 $(COMPOSE) $(PROFILES) up -d --build
 	@$(MAKE) --no-print-directory wait
 	@echo "Grafana: http://localhost:3000   Prometheus: http://localhost:9090"
+
+download-small-model:  ## fetch the small background model (Qwen3.5-0.8B Q4_K_M, ~0.53 GB) into MODEL_DIR
+	@mkdir -p $(MODEL_DIR)
+	@if [ -f "$(MODEL_DIR)/$(MODEL_SMALL_FILE)" ]; then echo "model present: $(MODEL_DIR)/$(MODEL_SMALL_FILE)"; \
+	else echo "downloading $(MODEL_SMALL_FILE) (~0.53 GB)"; \
+	  curl -fL --retry 3 -o "$(MODEL_DIR)/$(MODEL_SMALL_FILE).part" "https://huggingface.co/$(MODEL_SMALL_REPO)/resolve/main/$(MODEL_SMALL_FILE)" && \
+	  mv "$(MODEL_DIR)/$(MODEL_SMALL_FILE).part" "$(MODEL_DIR)/$(MODEL_SMALL_FILE)"; fi
+
+up-small:  ## core + OpenSearch + monitoring + the small background model (titles, summaries)
+	@test -f "$(MODEL_DIR)/$(MODEL_SMALL_FILE)" || (echo "run make download-small-model first"; exit 1)
+	SEARCH_URL=http://opensearch:9200 BACKGROUND_INFERENCE_URL=http://llama-small:8080 \
+	  $(COMPOSE) $(PROFILES) --profile small up -d --build
+	@$(MAKE) --no-print-directory wait
 
 up-open:  ## core stack with /v1/chat open too: the course's keyless curl and Artillery files work as-is
 	V1_AUTH=key,oauth,open $(COMPOSE) up -d --build
@@ -194,6 +209,6 @@ break-J:  ## memory pressure: Q8_0-sized settings under a tight memory limit
 break-K:  ## cold-cache stampede after a llama restart
 	$(PY) scripts/break_local.py stampede
 
-.PHONY: help env venv download-model up up-all up-open up-aws-sim wait down logs ps reindex switch aws-switch cdk-synth preflight smoke-local aws-preflight seed aws-deploy aws-smoke aws-sleep aws-wake aws-redrive aws-destroy apikey token oauth-token \
+.PHONY: help env venv download-model up up-all up-open up-aws-sim wait down logs ps reindex switch aws-switch download-small-model up-small cdk-synth preflight smoke-local aws-preflight seed aws-deploy aws-smoke aws-sleep aws-wake aws-redrive aws-destroy apikey token oauth-token \
         test capacity loadtest bench \
         break-A break-B break-C break-D break-H break-I break-J break-K

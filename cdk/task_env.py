@@ -45,6 +45,12 @@ DEFAULTS: Dict[str, str] = {
     "model_bucket": "",               # required for deploy: where `make seed` put the GGUF
     "model_key": "models/Qwen3.5-2B-Q4_K_M.gguf",
     "cognito_domain": "",             # prefix for the OAuth token URL; default derived from the stack
+    "table_name": "",                 # recovery only: use this existing (PITR-restored) table
+    "background_model": "false",      # true: a small llama-server for titles and summaries (+~$0.04/h)
+    "background_model_key": "models/Qwen3.5-0.8B-Q4_K_M.gguf",
+    "background_cpu": "1024",
+    "background_memory": "2048",
+    "background_slots": "2",
 }
 
 # settings that must never reach a deployed task (refused by the gateway in ECS anyway)
@@ -68,6 +74,13 @@ def inference_env(ctx: Dict[str, str]) -> Dict[str, str]:
         "LLAMA_THREADS": ctx["inference_threads"],
         # thinking is chosen per request by the gateway (ENABLE_THINKING), not here
     }
+
+
+def small_inference_env(ctx: Dict[str, str]) -> Dict[str, str]:
+    """The small background model: short jobs (titles <= 16 tokens, summaries <= 256)."""
+    return {"MODEL_PATH": "/models/model.gguf", "LLAMA_PORT": str(INFERENCE_PORT),
+            "LLAMA_PARALLEL": ctx["background_slots"], "LLAMA_CTX": str(4096 * int(ctx["background_slots"])),
+            "LLAMA_THREADS": "1", "LLAMA_CACHE_RAM": "256", "LLAMA_N_PREDICT": "256"}
 
 
 def gateway_env(ctx: Dict[str, str], *, region: str, table: str, queue_url: str, title_queue_url: str,
@@ -100,6 +113,9 @@ def gateway_env(ctx: Dict[str, str], *, region: str, table: str, queue_url: str,
         "UVICORN_KEEP_ALIVE_S": str(int(ctx["alb_idle_timeout_s"]) + 10),
         "UVICORN_GRACEFUL_S": "100",
     }
+    if ctx.get("background_model") == "true":
+        env["BACKGROUND_INFERENCE_URL"] = "http://inference-small.{}:{}".format(NAMESPACE, INFERENCE_PORT)
+        env["BACKGROUND_SLOTS"] = ctx["background_slots"]
     extra = json.loads(ctx.get("gateway_env") or "{}")
     bad = [k for k in extra if any(k == x.split("=")[0] for x in LOCAL_ONLY)]
     if bad:
@@ -108,8 +124,9 @@ def gateway_env(ctx: Dict[str, str], *, region: str, table: str, queue_url: str,
     return env
 
 
-def worker_env(*, table: str, queue_url: str, title_queue_url: str, search_endpoint: str) -> Dict[str, str]:
-    return {
+def worker_env(*, table: str, queue_url: str, title_queue_url: str, search_endpoint: str,
+               ctx: Dict[str, str] = None) -> Dict[str, str]:
+    env = {
         "GATEWAY_URL": "http://gateway.{}:{}".format(NAMESPACE, GATEWAY_PORT),
         "TABLE_NAME": table,
         "QUEUE_URL": queue_url,
@@ -117,6 +134,13 @@ def worker_env(*, table: str, queue_url: str, title_queue_url: str, search_endpo
         "SEARCH_URL": "https://" + search_endpoint if search_endpoint else "",
         "SEARCH_SIGV4": "true",
     }
+    if ctx:   # the summarizer finds the same window boundary as the gateway
+        env["CTX_PER_SLOT"] = str(ctx_per_slot(ctx))
+        extra = json.loads(ctx.get("gateway_env") or "{}")
+        for key in ("DEFAULT_MAX_TOKENS", "SUMMARIES_ENABLED", "SUMMARY_MAX_TOKENS"):
+            if key in extra:
+                env[key] = str(extra[key])
+    return env
 
 
 # names of the values that come from Secrets Manager (never plain environment variables)

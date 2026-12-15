@@ -14,6 +14,7 @@
   outbox        OUTBOX            {ms:013d}#{ulid}        event_type, payload, attempts (until the worker handled it)
   quota window  USER#{sub}        QUOTA                   window_start, out, inp, msgs (5-hour usage window)
   usage ledger  USER#{sub}        USAGE#{yyyy-mm-dd}      out, inp, msgs per UTC day (TTL 90 days)
+  async job     V1#{principal}    JOB#{job_id}            status queued|running|done|failed, request, result (TTL 24 h)
   chat in a     (chat meta)       + project_id            GSI2PK=PROJECT#{project_id}, GSI2SK=UPD#{iso}#{chat_id}
   project
 
@@ -286,6 +287,65 @@ class Store:
         return [{"day": i["SK"][len("USAGE#"):], "output_tokens": int(i.get("out", 0)), "input_tokens": int(i.get("inp", 0)),
                  "messages": int(i.get("msgs", 0))} for i in resp.get("Items", [])]
 
+    # ================================================================== async jobs (/v1/jobs)
+    JOB_TTL_S = 24 * 3600
+    RUNNING_STALE_S = 300           # a "running" job older than this lost its worker: it may be taken again
+
+    def _put_job(self, principal: str, request: dict) -> dict:
+        job_id, now = ulid(), time.time()
+        item = {"PK": "V1#" + principal, "SK": "JOB#" + job_id, "job_id": job_id, "status": "queued",
+                "request": json.dumps(request), "created": now_iso(), "ttl": int(now) + self.JOB_TTL_S}
+        self.t.put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
+        return _job_view(item)
+
+    def _get_job(self, principal: str, job_id: str) -> Optional[dict]:
+        item = self.t.get_item(Key={"PK": "V1#" + principal, "SK": "JOB#" + job_id}, ConsistentRead=True).get("Item")
+        return _job_view(item, with_request=True) if item else None
+
+    def _count_open_jobs(self, principal: str) -> int:
+        resp = self.t.query(KeyConditionExpression=Key("PK").eq("V1#" + principal) & Key("SK").begins_with("JOB#"),
+                            FilterExpression=Attr("status").is_in(["queued", "running"]), Select="COUNT")
+        return int(resp.get("Count", 0))
+
+    def _start_job(self, principal: str, job_id: str) -> bool:
+        """queued -> running (or take over a running job whose worker died). False: someone has it / done."""
+        now = time.time()
+        try:
+            self.t.update_item(
+                Key={"PK": "V1#" + principal, "SK": "JOB#" + job_id},
+                UpdateExpression="SET #s = :r, started = :iso, started_at = :now",
+                ConditionExpression="#s = :q OR (#s = :r AND started_at < :stale)",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":r": "running", ":q": "queued", ":iso": now_iso(),
+                                           ":now": Decimal(str(round(now, 3))),
+                                           ":stale": Decimal(str(round(now - self.RUNNING_STALE_S, 3)))})
+            return True
+        except ClientError as exc:
+            if _conditional_failed(exc):
+                return False
+            raise
+
+    def _finish_job(self, principal: str, job_id: str, status: str, result: Optional[dict] = None,
+                    error: Optional[dict] = None) -> None:
+        values = {":s": status}
+        expr = "SET #s = :s"
+        if status in ("done", "failed"):
+            expr += ", finished = :iso"
+            values[":iso"] = now_iso()
+        if result is not None:
+            expr += ", #r = :r"
+            values[":r"] = json.dumps(result)
+        if error is not None:
+            expr += ", #e = :e"
+            values[":e"] = json.dumps(error)
+        names = {"#s": "status"}
+        if result is not None:
+            names["#r"] = "result"
+        if error is not None:
+            names["#e"] = "error"
+        self.t.update_item(Key={"PK": "V1#" + principal, "SK": "JOB#" + job_id}, UpdateExpression=expr,
+                           ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+
     # ================================================================== outbox
     # Publishing to SQS is best effort (a request never fails because SQS is down), so an
     # event can be lost: a chat that never gets a title, or a deleted project whose chats
@@ -524,6 +584,35 @@ class Store:
         msgs = [_msg_view(i) for i in items]
         return (msgs if oldest_first else list(reversed(msgs))), more
 
+    def _messages_between(self, chat_id: str, after_id: Optional[str], before_id: str, limit: int = 200) -> List[dict]:
+        """Messages strictly after `after_id` (None = from the start) and strictly before `before_id`, oldest first."""
+        cond = Key("PK").eq("CHAT#" + chat_id) & Key("SK").between("MSG#" + (after_id or ""), "MSG#" + before_id)
+        resp = self.t.query(KeyConditionExpression=cond, Limit=limit + 2)
+        skip = {"MSG#" + before_id, "MSG#" + (after_id or "")}
+        return [_msg_view(i) for i in resp.get("Items", []) if i["SK"] not in skip][:limit]
+
+    def _get_summary(self, sub: str, chat_id: str) -> Optional[dict]:
+        item = self.t.get_item(Key={"PK": "USER#" + sub, "SK": "CHAT#" + chat_id},
+                               ProjectionExpression="summary, summary_upto, summary_tokens").get("Item")
+        if not item or not item.get("summary"):
+            return None
+        i = _plain(item)
+        return {"text": i["summary"], "upto": i.get("summary_upto"), "tokens": i.get("summary_tokens", 0)}
+
+    def _set_summary(self, sub: str, chat_id: str, text: str, upto: str, tokens: int) -> bool:
+        """Only moves forward, and never resurrects a deleted chat."""
+        try:
+            self.t.update_item(
+                Key={"PK": "USER#" + sub, "SK": "CHAT#" + chat_id},
+                UpdateExpression="SET summary = :t, summary_upto = :u, summary_tokens = :n",
+                ConditionExpression="attribute_exists(PK) AND (attribute_not_exists(summary_upto) OR summary_upto < :u)",
+                ExpressionAttributeValues={":t": text, ":u": upto, ":n": int(tokens)})
+            return True
+        except ClientError as exc:
+            if _conditional_failed(exc):
+                return False
+            raise
+
     def _put_message(self, chat_id: str, role: str, content: str, tokens: int, status: str = "complete",
                      message_id: Optional[str] = None, extra: Optional[dict] = None) -> dict:
         message_id = message_id or ulid()
@@ -693,6 +782,19 @@ def _project_view(item: dict) -> dict:
             "knowledge_files": i.get("knowledge_files", 0), "knowledge_bytes": i.get("knowledge_bytes", 0),
             "knowledge_version": i.get("knowledge_version", ""),
             "created": i.get("created"), "updated": i.get("updated")}
+
+
+def _job_view(item: dict, with_request: bool = False) -> dict:
+    i = _plain(item)
+    out = {"job_id": i["job_id"], "status": i.get("status"), "created": i.get("created"),
+           "started": i.get("started"), "finished": i.get("finished")}
+    if i.get("result"):
+        out["result"] = json.loads(i["result"])
+    if i.get("error"):
+        out["error"] = json.loads(i["error"])
+    if with_request and i.get("request"):
+        out["request"] = json.loads(i["request"])
+    return out
 
 
 def _file_view(item: dict) -> dict:

@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field
 
 from claude_common import metrics as M
 from claude_common.admission import USER, Rejected
-from claude_common.context import PromptTooLarge, clamp_max_tokens, context_usage, plan_context
+from claude_common.context import PromptTooLarge, clamp_max_tokens, context_usage, plan_context, summary_block
 from claude_common.ids import ulid
 from claude_common.llm_client import LlmError
 from claude_common.ratelimit import per_minute
@@ -143,7 +143,9 @@ async def get_chat(chat_id: str, request: Request, before: Optional[str] = None,
     st = get_state(request)
     chat = await _own_chat(st, user, chat_id)
     messages, more = await st.store.messages_page(chat_id, before, min(max(limit, 1), 200))
-    return {"chat": chat, "messages": messages, "has_more": more, "streaming": chat_id in st.active}
+    summary = await st.store.get_summary(user["sub"], chat_id)    # shown whenever the model may be using it
+    return {"chat": chat, "messages": messages, "has_more": more, "streaming": chat_id in st.active,
+            "summary": summary and {"text": summary["text"], "upto": summary["upto"]}}
 
 
 @router.patch("/chats/{chat_id}")
@@ -171,6 +173,18 @@ async def delete_chat(chat_id: str, request: Request, user=Depends(current_user)
         raise HTTPException(status_code=404, detail="chat not found")
     await st.publish_tracked("chat.deleted", sub=user["sub"], chat_id=chat_id)
     return Response(status_code=204)
+
+
+@router.get("/chats/{chat_id}/stream")
+async def resume_stream(chat_id: str, request: Request, after: int = 0, user=Depends(current_user)):
+    """Reconnect to an answer that is still being generated (after = deltas already received)."""
+    st = get_state(request)
+    await _own_chat(st, user, chat_id)
+    run = st.runs.get(chat_id)
+    if run is None or run.done:
+        raise HTTPException(status_code=404, detail={"error": "no_active_answer",
+                                                     "detail": "nothing is streaming; reload the chat"})
+    return StreamingResponse(_subscribe(st, run, max(0, after)), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 @router.post("/chats/{chat_id}/stop")
@@ -212,6 +226,9 @@ async def send_message(chat_id: str, body: SendBody, request: Request, user=Depe
     if state == "done":                       # a retried POST: replay the stored answer
         return StreamingResponse(_replay(record_.get("result") or {}), media_type="text/event-stream", headers=SSE_HEADERS)
     if state == "in_flight":
+        run = st.runs.get(chat_id)
+        if run is not None and run.client_msg_id == body.client_msg_id:   # a retried POST: join the live answer
+            return StreamingResponse(_subscribe(st, run), media_type="text/event-stream", headers=SSE_HEADERS)
         raise HTTPException(status_code=409, detail="this message is already being answered")
 
     holder = "{}:{}".format(chat_id, secrets.token_hex(6))
@@ -240,17 +257,31 @@ async def send_message(chat_id: str, body: SendBody, request: Request, user=Depe
         # project files: the best excerpts go in front of the question (this turn only; the
         # saved message keeps the user's own text). If they cannot fit, send without them.
         block, used_sources = ("", []) if brownout else await retrieve(st, project, user_msg["content"])
-        plan = None
-        if block:
-            asked = {"role": "user", "content": block + user_msg["content"]}
-            try:
-                plan = plan_context(system_prompt, system_tokens, history, asked,
-                                    new_tokens + await st.llm.tokenize(block), max_tokens, st.s.ctx_per_slot)
-            except PromptTooLarge:
-                used_sources = []
-        if plan is None:
-            plan = plan_context(system_prompt, system_tokens, history, user_msg, new_tokens,
-                                max_tokens, st.s.ctx_per_slot)
+        block_tokens = await st.llm.tokenize(block) if block else 0
+
+        def make_plan(sp, stoks):
+            nonlocal used_sources
+            if block:
+                asked = {"role": "user", "content": block + user_msg["content"]}
+                try:
+                    return plan_context(sp, stoks, history, asked, new_tokens + block_tokens, max_tokens,
+                                        st.s.ctx_per_slot)
+                except PromptTooLarge:
+                    used_sources = []
+            return plan_context(sp, stoks, history, user_msg, new_tokens, max_tokens, st.s.ctx_per_slot)
+
+        plan = make_plan(system_prompt, system_tokens)
+        used_summary = False
+        if (plan.dropped or older) and st.s.summaries_enabled:
+            # the chat no longer fits: what fell out is replaced by the worker's running summary
+            summary = await st.store.get_summary(sub, chat_id)
+            if summary:
+                try:
+                    plan = make_plan(system_prompt + summary_block(summary["text"]),
+                                     system_tokens + summary["tokens"] + await st.summary_header_tokens())
+                    used_summary = True
+                except PromptTooLarge:
+                    pass
         reason = st.safety.check_input([user_msg])
         if reason:
             raise HTTPException(status_code=400, detail={"error": "blocked", "reason": reason})
@@ -278,9 +309,9 @@ async def send_message(chat_id: str, body: SendBody, request: Request, user=Depe
     gr = GenRequest(route="chat", principal=sub, messages=plan.messages, max_tokens=max_tokens,
                     prompt_tokens=plan.prompt_tokens, priority=USER, queue_timeout=st.s.queue_timeout_s)
     first_exchange = not history and not older and not body.regenerate and chat.get("title_source") == "auto"
-    return StreamingResponse(_chat_stream(st, sub, chat_id, body, gr, plan, user_msg, holder, first_exchange,
-                                          used_sources, older),
-                             media_type="text/event-stream", headers=SSE_HEADERS)
+    run = _start_run(st, sub, chat_id, body, gr, plan, user_msg, holder, first_exchange, used_sources, older,
+                     used_summary)
+    return StreamingResponse(_subscribe(st, run), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 async def _replay(result: dict):
@@ -290,10 +321,97 @@ async def _replay(result: dict):
     yield _sse({"type": "done", "message": result, "replay": True})
 
 
-async def _chat_stream(st, sub, chat_id, body, gr: GenRequest, plan, user_msg, holder, first_exchange,
-                       used_sources=None, older=False):
+class AnswerRun:
+    """One answer being generated, decoupled from the HTTP response that asked for it.
+
+    The model runs in its own task and appends SSE events here; responses are readers
+    (_subscribe). If the connection drops (a flaky network, a laptop lid), the answer keeps
+    going for STREAM_RESUME_GRACE_S and the client can reconnect with GET .../stream?after=N.
+    If nobody comes back in time, the task is cancelled: the slot is freed, as before (Break
+    C), only a few seconds later. An explicit Stop (POST /stop) still cancels at once."""
+
+    def __init__(self, chat_id: str, client_msg_id: str, grace_s: float):
+        self.chat_id, self.client_msg_id, self.grace_s = chat_id, client_msg_id, grace_s
+        self.events: list = []            # SSE strings, in order
+        self.deltas: list = []            # the text of each delta event, in order
+        self.delta_at: list = []          # events index -> number of deltas before it
+        self.done = False
+        self.changed = asyncio.Event()
+        self.readers = 0
+        self.task: Optional[asyncio.Task] = None
+        self._grace = None
+
+    def emit(self, event: dict) -> None:
+        if event.get("type") == "delta":
+            self.deltas.append(event["text"])
+        self.events.append(_sse(event))
+        self.delta_at.append(len(self.deltas))
+        self.changed.set()
+
+    def finish(self) -> None:
+        self.done = True
+        self.changed.set()
+
+    def reader_joined(self) -> None:
+        self.readers += 1
+        if self._grace is not None:
+            self._grace.cancel()
+            self._grace = None
+
+    def reader_left(self) -> None:
+        self.readers -= 1
+        if self.readers == 0 and not self.done and self.task is not None:
+            self._grace = asyncio.get_running_loop().call_later(self.grace_s, self._abandon)
+
+    def _abandon(self) -> None:
+        if self.readers == 0 and not self.done and self.task is not None:
+            log(event="stream_abandoned", chat_id=self.chat_id, grace_s=self.grace_s)
+            self.task.cancel()
+
+
+async def _subscribe(st, run: AnswerRun, after: Optional[int] = None):
+    """Read a run from the start, or (after=N) resume after the N-th delta: meta again, the
+    missed text as one delta, then live events. ': ping' while nothing new arrives."""
+    run.reader_joined()
+    try:
+        i = 0
+        if after is not None and run.events:
+            yield run.events[0]                                   # meta
+            i = len(run.events)
+            upto = run.delta_at[i - 1]
+            missed = "".join(run.deltas[after:upto])
+            if missed:   # upto: deltas covered so far, so a second drop can resume from the right place
+                yield _sse({"type": "delta", "text": missed, "resumed": True, "upto": upto})
+        while True:
+            if i < len(run.events):
+                yield run.events[i]
+                i += 1
+                continue
+            if run.done:
+                return
+            run.changed.clear()
+            try:
+                await asyncio.wait_for(run.changed.wait(), timeout=st.s.ping_interval_s)
+            except asyncio.TimeoutError:
+                yield ": ping\n\n"
+    finally:
+        run.reader_left()
+
+
+def _start_run(st, sub, chat_id, body, gr: GenRequest, plan, user_msg, holder, first_exchange,
+               used_sources=None, older=False, used_summary=False) -> AnswerRun:
+    run = AnswerRun(chat_id, body.client_msg_id, st.s.stream_resume_grace_s)
     control: asyncio.Queue = asyncio.Queue()
     st.active[chat_id] = control
+    st.runs[chat_id] = run
+    run.task = asyncio.create_task(_produce(st, run, control, sub, chat_id, body, gr, plan, user_msg, holder,
+                                            first_exchange, used_sources, older, used_summary))
+    return run
+
+
+async def _produce(st, run: AnswerRun, control, sub, chat_id, body, gr: GenRequest, plan, user_msg, holder,
+                   first_exchange, used_sources, older, used_summary=False):
+    trimmed = bool(plan.dropped or older)
     assistant_id = ulid()
     stats = Stats()
     parts, status, error = [], "complete", None
@@ -305,9 +423,9 @@ async def _chat_stream(st, sub, chat_id, body, gr: GenRequest, plan, user_msg, h
                 await st.store.renew_lease(sub, holder, st.s.lease_ttl_s)
 
     renewer = asyncio.create_task(renew())
-    yield _sse({"type": "meta", "user_message_id": user_msg.get("message_id"), "assistant_message_id": assistant_id,
-                "dropped": plan.dropped, "older": older, "prompt_tokens": plan.prompt_tokens, "budget": plan.budget,
-                "sources": used_sources or []})
+    run.emit({"type": "meta", "user_message_id": user_msg.get("message_id"), "assistant_message_id": assistant_id,
+              "dropped": plan.dropped, "older": older, "prompt_tokens": plan.prompt_tokens, "budget": plan.budget,
+              "sources": used_sources or [], "summary": used_summary})
     try:
         for attempt in (1, 2):   # attempt 2 only if llama says the context is exceeded before any text
             try:
@@ -315,15 +433,14 @@ async def _chat_stream(st, sub, chat_id, body, gr: GenRequest, plan, user_msg, h
                                 st.s.temperature, st.s.enable_thinking)
                 async for ev in with_heartbeat(agen, st.s.ping_interval_s, control):
                     if ev is HEARTBEAT:
-                        yield ": ping\n\n"
-                        continue
+                        continue                         # readers send their own pings
                     kind, value = ev
                     if kind == "delta":
                         parts.append(value)
-                        yield _sse({"type": "delta", "text": value})
+                        run.emit({"type": "delta", "text": value})
                     elif kind == "blocked":
                         status = "blocked"
-                        yield _sse({"type": "error", "status": 400, "reason": "blocked", "retryable": False})
+                        run.emit({"type": "error", "status": 400, "reason": "blocked", "retryable": False})
                         break
                 break
             except LlmError as exc:
@@ -340,25 +457,29 @@ async def _chat_stream(st, sub, chat_id, body, gr: GenRequest, plan, user_msg, h
                                   "detail": exc.detail[:200]}
     except Stopped:
         status = "stopped"
-    except BaseException:                       # client disconnected (abort / tab closed)
+    except BaseException:                       # abandoned (no reader came back) or shutdown
         status = "stopped"
         with anyio.CancelScope(shield=True):    # anyio cancellation is level-triggered: shield the save
             await _finalize(st, sub, chat_id, body, gr, stats, assistant_id, parts, status, holder,
-                            renewer, first_exchange, user_msg, used_sources)
+                            renewer, first_exchange, user_msg, used_sources, trimmed)
+            run.emit({"type": "done", "status": status, "message": None, "stats": stats.public()})
+            run.finish()
         raise
     with anyio.CancelScope(shield=True):
         message = await _finalize(st, sub, chat_id, body, gr, stats, assistant_id, parts, status, holder,
-                                  renewer, first_exchange, user_msg, used_sources)
+                                  renewer, first_exchange, user_msg, used_sources, trimmed)
     if error:
-        yield _sse(dict(type="error", **error))
-    yield _sse({"type": "done", "status": status, "message": message, "stats": stats.public()})
+        run.emit(dict(type="error", **error))
+    run.emit({"type": "done", "status": status, "message": message, "stats": stats.public()})
+    run.finish()
 
 
 async def _finalize(st, sub, chat_id, body, gr, stats, assistant_id, parts, status, holder, renewer,
-                    first_exchange, user_msg, used_sources=None) -> Optional[dict]:
+                    first_exchange, user_msg, used_sources=None, trimmed=False) -> Optional[dict]:
     """Runs exactly once per send, shielded from cancellation: save what was generated,
     settle the limits, release the lease, emit events."""
     st.active.pop(chat_id, None)
+    st.runs.pop(chat_id, None)
     renewer.cancel()
     stats.finish()
     text = "".join(parts)
@@ -383,6 +504,8 @@ async def _finalize(st, sub, chat_id, body, gr, stats, assistant_id, parts, stat
             await st.events.publish("message.completed", sub=sub, chat_id=chat_id, message_ids=ids)
         if first_exchange and message:
             await st.publish_tracked("chat.created", sub=sub, chat_id=chat_id)
+        if trimmed and message and st.s.summaries_enabled:      # best effort: the next answer asks again
+            await st.events.publish("chat.summarize", sub=sub, chat_id=chat_id)
     except Exception as exc:  # noqa: BLE001
         log(event="finalize_failed", chat_id=chat_id, error=repr(exc)[:300])
     finally:

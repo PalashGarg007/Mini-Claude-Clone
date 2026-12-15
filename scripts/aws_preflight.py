@@ -18,6 +18,8 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 NEEDED_VCPU = 2 * 4 + 2 * 0.5 + 0.25   # llama and gateway both run twice during a no-downtime deploy, + worker
+if os.environ.get("BACKGROUND_MODEL", "").lower() == "true":
+    NEEDED_VCPU += 2 * 1                # the small background model, also twice during its deploy
 EXPECTED_MODEL_BYTES = 1_200_000_000   # the Q4_K_M GGUF is ~1.28 GB
 
 results = []
@@ -66,6 +68,15 @@ def main() -> int:
         except ClientError as exc:
             check("model in S3", False, "s3://{}/{}: {}".format(args.bucket, args.key, exc.response["Error"]["Code"]),
                   "make seed MODEL_BUCKET={}".format(args.bucket))
+
+    if args.bucket:
+        try:
+            v = session.client("s3").get_bucket_versioning(Bucket=args.bucket).get("Status", "off")
+            check("model bucket versioning", True if v == "Enabled" else None, v,
+                  "aws s3api put-bucket-versioning --bucket {} --versioning-configuration Status=Enabled "
+                  "(an overwritten or deleted model can be restored)".format(args.bucket))
+        except ClientError as exc:
+            check("model bucket versioning", None, "cannot read: " + exc.response["Error"]["Code"])
 
     if args.search == "true":
         try:

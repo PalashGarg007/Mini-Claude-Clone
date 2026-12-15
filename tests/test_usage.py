@@ -20,7 +20,9 @@ def test_fresh_user_has_every_limit_full(gateway_factory):
 
 
 def test_meter_goes_down_after_a_message_and_shows_context(gateway_factory):
-    gw = gateway_factory(LIMIT_RPM=20, LIMIT_OTPM=8000)
+    # slow refills (6 messages/min, 600 input tokens/min) so a slow moment in a long run cannot refill the
+    # buckets before the check
+    gw = gateway_factory(LIMIT_RPM=6, LIMIT_ITPM=600, LIMIT_OTPM=8000)   # itpm refills 10 tokens/s
     with httpx.Client(base_url=gw.url, timeout=20) as c:
         h = login(c, "meter")
         chat = c.post("/api/chats", json={}, headers=h).json()
@@ -28,7 +30,7 @@ def test_meter_goes_down_after_a_message_and_shows_context(gateway_factory):
         assert code == 200
         u = c.get("/api/usage", params={"chat_id": chat["chat_id"]}, headers=h).json()
     left = {l["kind"]: l for l in u["limits"]}
-    assert left["rpm"]["remaining"] == 19 and left["rpm"]["full_in_s"] > 0
+    assert left["rpm"]["remaining"] == 5 and left["rpm"]["full_in_s"] > 0
     assert left["itpm"]["remaining"] < left["itpm"]["limit"]
     # output was pre-charged at max_tokens (512), then refunded down to what the answer used
     # (3 tokens); the bucket refills at 8000/60 = 133 tokens/s, so allow for a few seconds

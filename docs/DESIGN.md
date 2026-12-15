@@ -95,6 +95,7 @@ open http://localhost:8080
 | `make reindex` | one-off backfill: index every existing chat into OpenSearch (chats written while search was off); safe to repeat |
 | `make preflight` | all tests + `cdk synth` + `make smoke-local`: everything checkable without AWS |
 | `make switch NAME=... VALUE=...` | runtime switches (no NAME = show them) |
+| `make download-small-model`, `make up-small` | the optional small background model (Qwen3.5-0.8B, 0.53 GB) |
 | `make aws-preflight` / `seed` / `aws-deploy` / `aws-smoke` / `aws-switch` / `aws-redrive` / `aws-sleep` / `aws-wake` / `aws-destroy` | the AWS steps (README section 7) |
 | `make test` | pytest: units, store (moto), thin client and gateway end to end with a fake llama-server, worker |
 | `make capacity` | `measure_throughput.py` → the Artillery numbers for the TAs (see below) |
@@ -119,7 +120,10 @@ open http://localhost:8080
 | `GET/POST /api/projects/{id}/files`, `DELETE /api/projects/{id}/files/{file_id}` | Bearer JWT | project files: upload `{name, content}` (UTF-8 text as JSON; 413 over the file or project cap, 409 over the file count, 415 binary) |
 | `GET /api/chats/{id}?before=&limit=` | Bearer JWT | newest `limit` (60) messages, or those before a message id, + `has_more` |
 | `POST /api/chats/{id}/messages` | Bearer JWT | send or regenerate; SSE `meta`/`delta`/`error`/`done`; 429 `quota` when the 5-hour window is used up |
-| `POST /api/chats/{id}/stop` | Bearer JWT | Stop backstop |
+| `POST /api/chats/{id}/stop` | Bearer JWT | Stop: cancels the answer at once |
+| `GET /api/chats/{id}/stream?after=N` | Bearer JWT | reconnect to an answer still being generated (N = deltas already received); 404 when nothing is streaming |
+| `GET /api/chats/{id}/export?format=md\|json`, `GET /api/export` | Bearer JWT | one chat as a download; the whole account as one streamed JSON file |
+| `POST /v1/jobs`, `GET /v1/jobs/{id}` | `V1_AUTH` | async jobs: 202 + `job_id` (Location, Retry-After), then `queued` / `running` / `done` (same result fields as `/v1/chat`) / `failed`; 429 over `MAX_OPEN_JOBS` per caller |
 | `GET /api/usage?chat_id=` | Bearer JWT | usage meter: per-minute limits left (buckets read without spending, time until full) and the chat's context window (`used`, `total`, `budget`, `dropped`, `older`, `instructions`, `knowledge_max`), the 5-hour window (`quota`: used, limits, `resets_at`) and today's ledger row (`today`) |
 | `GET /api/search?q=` | Bearer JWT | OpenSearch, filtered by the caller's `sub` |
 | `/health`, `/ready`, `/metrics` | none | liveness, readiness (503 + Retry-After while the model loads), Prometheus |
@@ -198,6 +202,8 @@ curl -s localhost:8000/v1/chat -H "x-api-key: $(make -s apikey)" -H 'Content-Typ
 | idempotency | `CHAT#{chat_id}` | `IDEMP#{client_msg_id}` | `in_flight` with its own 2-min expiry, so a crashed gateway can't block retries; `done` replays |
 | rate bucket | `USER#{sub}` | `LIMIT#{rpm,itpm,otpm}` | tokens, last, version (optimistic concurrency) |
 | lease | `USER#{sub}` | `LEASE#{n}` | `expires_at`, renewed every 20 s while streaming; a crash frees itself (no leaked counters) |
+| async job | `V1#{principal}` | `JOB#{job_id}` | status, request, result/error, `started_at` (stale after 5 min: another worker may take it), TTL 24 h |
+| chat summary | (chat meta) | | `summary`, `summary_upto` (last message it covers), `summary_tokens`; only moves forward |
 | quota window | `USER#{sub}` | `QUOTA` | `window_start`, out, inp, msgs (atomic ADD; a new window opens with the first answer after expiry) |
 | usage ledger | `USER#{sub}` | `USAGE#{yyyy-mm-dd}` | out, inp, msgs per UTC day, TTL 90 days |
 | outbox | `OUTBOX` | `{ms:013d}#{ulid}` | `event_type`, payload, attempts; deleted by the worker once handled |
@@ -232,6 +238,31 @@ Why these keys:
 - **Dependency outages vs bad messages:** an OpenSearch connection error, 5xx or 429 is an outage, not a bad message. The worker sends a new copy with `DelaySeconds` 30 s, 2 min, 10 min, then 15 min (8 attempts, ~1.5 h) and deletes the original, so the SQS receive count never reaches the DLQ during an outage. After that the message fails normally and lands in the DLQ; `make aws-redrive` moves DLQ messages back after the fix.
 - **project.deleted** deletes each chat's meta at once (it leaves the sidebar), then publishes one tracked `chat.deleted` per chat, so messages and search documents are retried per chat.
 
+### Resumable streams
+- An answer runs as its own task (`AnswerRun`) that appends SSE events to a buffer; each HTTP response is a reader. A retried send with the same `client_msg_id` joins the live answer (instead of 409), and `GET .../stream?after=N` resumes after the N-th delta: meta again, the missed text as one delta (with `upto`, so a second drop resumes correctly), then live events.
+- When the last reader leaves, a `STREAM_RESUME_GRACE_S` (10 s) timer starts; if nobody reconnects, the task is cancelled: the llama stream closes and the slot is freed (Break C, 10 s later than before). An explicit Stop cancels at once. `/v1/chat` keeps the old behaviour (cancel on disconnect).
+- The UI reconnects up to 3 times (0.8 s, 1.6 s, 3.2 s) when a stream ends without `done`.
+- On shutdown the gateway gives orphaned answers 10 s, then cancels them; the save is shielded either way.
+
+### Conversation summarizer
+- Trigger: an answer in a chat whose history no longer fits (`dropped` or `older`) publishes `chat.summarize` (best effort; the next answer asks again).
+- Worker: the window boundary is the oldest message that still fits one slot (same read as the gateway, same `CTX_PER_SLOT`). Messages after `summary_upto` and before the boundary are folded into the summary in steps of at most `SUMMARY_INPUT_TOKENS` (1,800), so the summarizer's own prompt always fits; a backlog chains one step per job. Fewer than `SUMMARY_MIN_NEW` (6) new messages = no model call.
+- Gateway: when a chat is trimmed and has a summary, the summary goes into the system prompt (stable from turn to turn, so the prompt cache keeps working), counted as its exact `output_tokens` plus the header. The chat view shows it in a collapsible note, labeled as automatic.
+- Limits: `SUMMARIES_ENABLED`, `SUMMARY_MAX_TOKENS` (200). A 2B model summarizes adequately, not well; the label says so.
+
+### Async jobs and the model-work queue
+- `chat.created` (titles), `chat.summarize` and `job.submitted` share the capacity-gated queue: the worker asks `/internal/capacity` first and receives only when a model can take work. `/internal/complete` has a `purpose`: `title` / `summary` (short, low temperature, small model if there is one) or `job` (like `/v1/chat`: system prompt, safety filter, normal temperature, always the main model).
+- A busy model is not a failure: the message is re-sent as a new message with a 15 s delay (receive count starts again), up to an hour. Long jobs keep their SQS message invisible (extended every 60 s) so they are not delivered twice mid-run.
+- Jobs are tracked in the outbox (they must not be lost) and expire after 24 h.
+
+### Small background model
+- `BACKGROUND_INFERENCE_URL` (+ `BACKGROUND_SLOTS`, 2): a second client with its own admission. Titles and summaries go there when it is up (health polled with the main model); jobs and chat always use the main model. If the small model fails before producing text, the work falls back to the main model at background priority.
+- Local: `make download-small-model` (0.53 GB), `make up-small` (profile `small`). AWS: `-c background_model=true` adds a 1 vCPU / 2 GB ARM64 task (Cloud Map `inference-small`, reachable only from the gateway).
+
+### Recovery
+- DynamoDB point-in-time recovery: restore to any second of the last 35 days (deleting the table also leaves a 35-day backup). A restore creates a new table; `-c table_name=<restored>` makes the stack use it instead of creating one (and never deletes it).
+- The model bucket is outside the stack; `make aws-preflight` suggests S3 versioning so an overwritten model can be recovered.
+
 ### Shutdown and deploys (drain)
 - **Gateway:** on SIGTERM (chained onto uvicorn's handler) it sets `draining`: `/health` and `/ready` return 503, and requests that start work (`/v1/chat`, chat sends, file uploads, `/internal/complete`) get 503 + Retry-After 2, which the UI and the worker retry. Streams already running finish (uvicorn graceful 100 s, ECS stop timeout 120 s). The ALB's deregistration delay is 180 s, longer than the longest answer.
 - **llama-server:** the entrypoint runs it in the background and traps SIGTERM: it polls `/slots` until no slot is busy (at most `LLAMA_DRAIN_S`, 100 s), then stops it. On AWS the service deploys 100/200, so the new task has loaded the model before the old one drains. Locally: `docker compose stop llama` 0.6 s into an answer, and the answer still completed (13 s drain).
@@ -265,7 +296,7 @@ One DynamoDB item, read by the gateway every `SWITCHES_POLL_S` (10 s); if Dynamo
 
 ## Testing
 
-`make test` runs 162 tests in about 85 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
+`make test` runs 184 tests in about 105 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
 
 | Suite | Covers |
 |---|---|
@@ -280,8 +311,13 @@ One DynamoDB item, read by the gateway every `SWITCHES_POLL_S` (10 s); if Dynamo
 | `test_preflight.py` | the gateway starts with the stack's exact settings inside a simulated ECS task (default, 1 slot, search off, 15 s ALB, retuned limits); a missing secret stops it; worker settings; a context too small per slot is refused |
 | `test_robustness.py` | drain: open stream finishes, new work 503 + Retry-After, `/health` 503; search outage re-queued with a delay, not dead-lettered, and dead-lettered after the last attempt; outbox cleared when handled, sweeper re-publishes a lost title event and a lost project delete, gives up after max attempts; only the fitting window is read, the UI pages older messages, a long chat sends only what fits and says so |
 | `test_switches.py` | parsing and defaults; read-only blocks writes but not reads or Stop; keyless `/v1` switched off while keys work; pause background + brownout (max_tokens 256); last good copy kept when DynamoDB fails |
+| `test_jobs.py` | submit → poll → done with the `/v1/chat` result fields (system prompt, max_tokens kept); owner-only; open-jobs cap (429); 413; jobs wait while users hold the slots; a running job whose worker died is taken over |
+| `test_resume.py` | reconnect gets the missed text and the rest (nothing lost or doubled, `upto` correct); nobody returns → cancelled after the grace window, slot freed, saved as stopped; a retried POST joins the live answer (one generation); explicit Stop still immediate; owner-only |
+| `test_summarizer.py` | a trimmed chat queues a summary; the worker's prompt and result; the gateway then sends it (system prompt) and the chat view shows it; nothing to summarize / too little new / deleted chat = no model call; a long backlog in steps; the summary only moves forward and never resurrects a chat |
+| `test_small_model.py` | titles go to the small model, jobs and chat to the main one; the small model down → fallback to the main model; no small model → nothing changes |
+| `test_export.py` | Markdown and JSON export of one chat; owner-only; the account export is valid JSON with every chat and project file text |
 | `test_quota.py` | the window opens, accumulates and expires; the ledger; a UI user is stopped at the limit (429 `quota`, Retry-After ≈ 5 h, retries refused too), other users and `/v1/chat` are not; usage shows an unopened window; nonsense quota settings stop startup |
-| `cdk/tests/test_stack.py` | 19 template tests: the pre-flight findings above, plus secrets only via Secrets Manager, no local-only setting in any task, Cognito clients, optional search, model bucket read-only and required, circuit breakers, drain (deregistration 180 s, llama 100/200 with a 120 s stop timeout), course outputs, log retention |
+| `cdk/tests/test_stack.py` | 22 template tests: the pre-flight findings above, plus secrets only via Secrets Manager, no local-only setting in any task, Cognito clients, optional search, model bucket read-only and required, circuit breakers, drain (deregistration 180 s, llama 100/200 with a 120 s stop timeout), point-in-time recovery and the restore path, the optional small model, the worker's window size, course outputs, log retention |
 | `test_worker.py` | title end to end, rename wins, no capacity → no receive (no DLQ), index + delete, late index after delete, failing handler → DLQ, reindex backfills every user's chats and a second run does not duplicate |
 
 ---
@@ -472,6 +508,21 @@ Scale inference to 0 overnight with `make aws-sleep`.
 
 ---
 
+## Roadmap
+
+After the first deploy and its measurements, in this order:
+
+| Step | What | Why | Cost |
+|---|---|---|---|
+| **B1** | max queue from the measured seconds per request (Little's Law), `.env` values become caps | Fargate CPUs differ from run to run; a fixed queue either times out or turns people away too early | none |
+| **B2** | brownout steps switched on automatically as the queue fills (pause background → no passages → 256-token answers → 429) | more answers per slot before refusing anyone | none |
+| **B3** | alarms on time to first token p95, the 429 rate and "slots busy, no tokens for 2 min" (a hung llama); request ids through SQS | slow degradation and hangs, which `/health` does not show | none |
+| **B4** | WAF rate limit per IP on keyless `/v1/chat` (or `V1_OPEN_CIDRS`), scheduled scale-down at night | anyone with the URL can fill the queue; forgetting `aws-sleep` costs money | ~$6/month |
+| **C** | admission control in a sidecar next to llama-server (same OpenAI-compatible API, 429 + Retry-After); gateways keep auth, storage and streaming | two gateways in two AZs become safe: no single gateway, deploy overlap stops mattering | small CPU in the llama task; ~2–3 days |
+| **after C** | autoscaling inference on queue depth: target tracking on `RequestsQueued` / `AdmissionQueued`, max 2 tasks, scale in after 10 idle minutes; the gateway picks the least-loaded sidecar | sustained load gets a second llama task. Needs C first: today the gateway's semaphore counts 4 slots and would not use a second task correctly (or would oversubscribe it) | +$0.16/h while scaled out |
+
+The last step is the course's Break E (scale-out lag): a new task needs about 2 minutes (S3 pull + model load), so autoscaling helps sustained load, not spikes. Admission control (429 + Retry-After) still has to absorb the first minutes of a spike.
+
 ## Repo layout
 
 ```
@@ -488,8 +539,8 @@ infra/local/                    Prometheus, Grafana dashboard, ALB-like idle-tim
 load-test/                      course containment + collapse (with x-api-key), TTFT ramp + processor.js
 scripts/                        measure_throughput, break_scenarios (course), break_local (H-K), llm_auth (key/OAuth),
                                  run_evidence.sh, summarize_artillery, seed (S3 upload), aws_preflight, aws_smoke
-tests/                          fake_llama + 143 tests
-cdk/                            stack.py (AWS), task_env.py (every container's settings), app.py, tests/ (19)
+tests/                          fake_llama + 162 tests
+cdk/                            stack.py (AWS), task_env.py (every container's settings), app.py, tests/ (22)
 .github/workflows/ci.yml        CI: tests on Linux + Windows, cdk synth, compose/script/line-ending checks, make.ps1 parse
 make.ps1                        Windows PowerShell port of the Makefile (results go to results/windows/)
 results/                        evidence from machine A (macOS); results/windows/ from machine B (Windows)

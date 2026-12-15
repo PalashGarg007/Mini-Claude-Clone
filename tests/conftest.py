@@ -99,7 +99,7 @@ def gateway_factory(aws, llama, monkeypatch):
                 "MAX_QUEUE": "2", "QUEUE_TIMEOUT_S": "3", "V1_QUEUE_TIMEOUT_S": "2", "PING_INTERVAL_S": "0.3",
                 "JSON_HEARTBEAT_S": "0.3", "METRICS_POLL_S": "0.2", "LEASE_RENEW_S": "0.5",
                 "FIRST_TOKEN_TIMEOUT_S": "5", "INTER_TOKEN_TIMEOUT_S": "3", "SEARCH_URL": "",
-                "LOCAL_KEY_BITS": "1024"}
+                "LOCAL_KEY_BITS": "1024", "STREAM_RESUME_GRACE_S": "0.5"}
         base.update({k: str(v) for k, v in env.items()})
         for k, v in base.items():
             monkeypatch.setenv(k, v)

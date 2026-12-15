@@ -26,6 +26,7 @@ OUTBOX_STALE_S were lost on the way (SQS down when the gateway published, or a c
 the sweeper publishes them again, up to OUTBOX_MAX_ATTEMPTS times.
 """
 import asyncio
+import contextlib
 import json
 import re
 import signal
@@ -39,6 +40,9 @@ from claude_common.events import TITLE_EVENTS, make_sqs, resolve_queue_url
 from claude_common.search import SearchClient
 from claude_common.store import Store, make_table
 
+SUMMARY_PROMPT = ("You keep a running summary of a long conversation. Merge the earlier summary (if any) with "
+                  "the new part of the conversation into ONE short summary of at most {words} words. Keep facts, names, "
+                  "numbers, decisions and open questions; drop small talk. Write only the summary.")
 TITLE_PROMPT = ("Write a short title (3 to 6 words) for a chat that starts with the exchange below. "
                 "Reply with the title only: no quotes, no punctuation at the end.")
 
@@ -62,6 +66,7 @@ class SearchDown(Exception):
     not a bad message. Retried with a growing delay instead of burning the SQS receive count."""
 
 
+BUSY_MAX_ATTEMPTS = 240          # x 15 s = an hour of a busy model, then the DLQ
 SEARCH_RETRY_DELAYS = (30, 120, 600, 900, 900, 900, 900, 900)   # s, ~1.5 h in all; SQS caps a delay at 900 s
 
 
@@ -107,14 +112,19 @@ class Worker:
         except httpx.HTTPError:
             return False
 
-    async def complete(self, messages, max_tokens) -> str:
+    async def complete(self, messages, max_tokens, purpose: str = "title") -> str:
+        return (await self.complete_full(messages, max_tokens, purpose)).get("text", "")
+
+    async def complete_full(self, messages, max_tokens, purpose: str = "title") -> dict:
         r = await self.http.post(self.s.gateway_url + "/internal/complete",
-                                 json={"messages": messages, "max_tokens": max_tokens},
-                                 headers={"x-internal-token": self.s.internal_token}, timeout=60.0)
+                                 json={"messages": messages, "max_tokens": max_tokens, "purpose": purpose},
+                                 headers={"x-internal-token": self.s.internal_token}, timeout=300.0)
         if r.status_code in (429, 503):
             raise Busy()
+        if r.status_code >= 400 and purpose == "job" and not r.json().get("retryable", True):
+            return {"error": r.json(), "status": r.status_code}
         r.raise_for_status()
-        return r.json().get("text", "")
+        return r.json()
 
     # ------------------------------------------------------------------ handlers
     async def handle_title(self, ev: dict) -> str:
@@ -133,6 +143,77 @@ class Worker:
         ok = await self.store.set_auto_title(sub, chat_id, title)
         self.processed["titles"] += 1
         return "titled" if ok else "skipped"
+
+    async def handle_job(self, ev: dict) -> str:
+        """An async /v1/jobs request: run it like /v1/chat at background priority, store the result."""
+        principal, job_id = ev["principal"], ev["job_id"]
+        job = await self.store.get_job(principal, job_id)
+        if not job or job["status"] in ("done", "failed"):
+            return "skipped"                         # expired (TTL), or a duplicate delivery
+        if not await self.store.start_job(principal, job_id):
+            return "skipped"                         # another worker is on it
+        req = job["request"]
+        try:
+            out = await self.complete_full(req["messages"], req["max_tokens"], purpose="job")
+        except Busy:
+            await self.store.finish_job(principal, job_id, "queued")      # back in line, retried by SQS
+            raise
+        if "error" in out:
+            await self.store.finish_job(principal, job_id, "failed", error=out["error"])
+            return "failed_job"
+        result = {k: out.get(k) for k in ("text", "blocked", "output_tokens", "thinking_tokens", "ttft_ms",
+                                          "total_ms", "tokens_per_second")}
+        await self.store.finish_job(principal, job_id, "done", result=result)
+        self.processed["jobs"] = self.processed.get("jobs", 0) + 1
+        return "done"
+
+    async def handle_model_work(self, ev: dict) -> str:
+        kind = ev.get("type")
+        if kind == "job.submitted":
+            return await self.handle_job(ev)
+        if kind == "chat.summarize":
+            return await self.handle_summary(ev)
+        return await self.handle_title(ev)
+
+    async def handle_summary(self, ev: dict) -> str:
+        """Fold the messages that fell out of the context window into the chat's running summary.
+
+        Window boundary = the oldest message that still fits one slot (same read as the gateway).
+        Unsummarized = after summary_upto and before that boundary. Done in steps of at most
+        SUMMARY_INPUT_TOKENS, so the summarizer's own prompt always fits; a long backlog chains."""
+        s, sub, chat_id = self.s, ev["sub"], ev["chat_id"]
+        if not s.summaries_enabled or not await self.store.get_chat(sub, chat_id):
+            return "skipped"
+        window, older = await self.store.recent_messages(chat_id, s.ctx_per_slot - s.default_max_tokens - 400)
+        if not older or not window:
+            return "skipped"                                   # everything still fits
+        prev = await self.store.get_summary(sub, chat_id)
+        pending = await self.store.messages_between(chat_id, prev and prev["upto"], window[0]["message_id"])
+        if len(pending) < s.summary_min_new:
+            return "skipped"                                   # not worth a model call yet
+        take, used = [], 0
+        for m in pending:
+            cost = min(int(m.get("tokens") or 0), 300) + 8
+            if take and used + cost > s.summary_input_tokens:
+                break
+            take.append(m)
+            used += cost
+        lines = ["{}: {}".format("User" if m["role"] == "user" else "Assistant",
+                                 m["content"] if len(m["content"]) <= 1200 else m["content"][:1200] + " [...]")
+                 for m in take]
+        prompt = [{"role": "system", "content": SUMMARY_PROMPT.format(words=int(s.summary_max_tokens * 0.7))},
+                  {"role": "user", "content": "Earlier summary:\n{}\n\nNew part of the conversation:\n{}".format(
+                      prev["text"] if prev else "(none yet)", "\n\n".join(lines))}]
+        out = await self.complete_full(prompt, s.summary_max_tokens, purpose="summary")
+        text = (out.get("text") or "").strip()
+        if not text:
+            return "skipped"
+        ok = await self.store.set_summary(sub, chat_id, text, take[-1]["message_id"], int(out.get("output_tokens") or 0))
+        self.processed["summaries"] = self.processed.get("summaries", 0) + 1
+        if ok and len(take) < len(pending):                   # backlog left: one more step later
+            await asyncio.to_thread(self.sqs.send_message, QueueUrl=self.titles_url,
+                                    MessageBody=json.dumps({"type": "chat.summarize", "sub": sub, "chat_id": chat_id}))
+        return "summarized" if ok else "skipped"
 
     async def handle_event(self, ev: dict) -> str:
         kind = ev.get("type")
@@ -165,8 +246,8 @@ class Worker:
                 await self.publish_tracked("chat.deleted", sub=ev["sub"], chat_id=chat_id)
             self.processed["deleted"] += await self.store.delete_partition("PROJECT#" + ev["project_id"])  # files
             return "deleted"
-        if kind == "chat.created":                    # misrouted: handle anyway
-            return await self.handle_title(ev)
+        if kind in TITLE_EVENTS:                      # misrouted: handle anyway
+            return await self.handle_model_work(ev)
         return "ignored"
 
     async def _purge_chat(self, sub: str, chat_id: str) -> None:
@@ -188,17 +269,34 @@ class Worker:
         await asyncio.to_thread(self.sqs.change_message_visibility, QueueUrl=url,
                                 ReceiptHandle=msg["ReceiptHandle"], VisibilityTimeout=seconds)
 
+    async def _keep_invisible(self, url: str, msg: dict, every_s: float = 60, extend_s: int = 120):
+        while True:
+            await asyncio.sleep(every_s)
+            with contextlib.suppress(Exception):
+                await self._retry_later(url, msg, extend_s)
+
     async def process(self, url: str, msg: dict, handler) -> str:
         ev = json.loads(msg["Body"])
+        keeper = asyncio.create_task(self._keep_invisible(url, msg))   # a long job is not redelivered mid-run
         try:
             outcome = await handler(ev)
             if ev.get("outbox"):
                 await self.store.delete_outbox(ev["outbox"])      # handled: no need to re-publish
             await self._delete(url, msg)
         except Busy:
+            # the model was busy: a NEW copy with a delay, so waiting never counts toward the DLQ
+            # (jobs may need the main model while only the small one is free)
             self.processed["busy"] += 1
-            await self._retry_later(url, msg, 15)
-            outcome = "busy"
+            busy = int(ev.get("busy_attempt", 0))
+            if busy >= BUSY_MAX_ATTEMPTS:
+                self.processed["failed"] += 1
+                outcome = "failed"
+                log(event="busy_giving_up", type=ev.get("type"), attempts=busy)
+            else:
+                await asyncio.to_thread(self.sqs.send_message, QueueUrl=url,
+                                        MessageBody=json.dumps(dict(ev, busy_attempt=busy + 1)), DelaySeconds=15)
+                await self._delete(url, msg)
+                outcome = "busy"
         except SearchDown as exc:
             attempt = int(ev.get("search_attempt", 0))
             if attempt >= len(SEARCH_RETRY_DELAYS):        # down for hours: let SQS move it to the DLQ
@@ -220,6 +318,8 @@ class Worker:
             outcome = "failed"
             log(event="handler_failed", type=ev.get("type"), chat_id=ev.get("chat_id"), error=repr(exc)[:300],
                 receive_count=msg.get("Attributes", {}).get("ApproximateReceiveCount"))
+        finally:
+            keeper.cancel()
         log(event="processed", type=ev.get("type"), chat_id=ev.get("chat_id"), outcome=outcome)
         return outcome
 
@@ -228,7 +328,7 @@ class Worker:
             return 0
         msgs = await self._receive(self.titles_url, wait_s, 1)
         for m in msgs:
-            await self.process(self.titles_url, m, self.handle_title)
+            await self.process(self.titles_url, m, self.handle_model_work)
         return len(msgs)
 
     async def events_once(self, wait_s: int = 10) -> int:

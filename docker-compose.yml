@@ -55,6 +55,33 @@ services:
       retries: 40
       start_period: 10s
 
+  # profile "small": Qwen3.5-0.8B for titles and summaries (make download-small-model; make up-small)
+  llama-small:
+    profiles: ["small"]
+    build:
+      context: ./services/inference
+      args:
+        LLAMA_PLATFORM: ${LLAMA_PLATFORM:-linux/arm64}
+    environment:
+      MODEL_PATH: /models/${MODEL_SMALL_FILE:-Qwen3.5-0.8B-Q4_K_M.gguf}
+      LLAMA_PARALLEL: ${BACKGROUND_SLOTS:-2}
+      LLAMA_CTX: ${LLAMA_SMALL_CTX:-8192}
+      LLAMA_THREADS: ${LLAMA_SMALL_THREADS:-2}
+      LLAMA_CACHE_RAM: "256"
+      LLAMA_N_PREDICT: "256"
+    volumes:
+      - ${MODEL_DIR:-./models}:/models:ro
+    mem_limit: 1500m
+    stop_grace_period: 110s
+    cpus: ${LLAMA_SMALL_CPUS:-0}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 10s
+
   # ---------------------------------------------------------------- AWS stand-ins
   dynamodb:
     image: amazon/dynamodb-local:latest
@@ -133,6 +160,11 @@ services:
       QUOTA_WINDOW_H: ${QUOTA_WINDOW_H:-}
       QUOTA_OUTPUT_TOKENS: ${QUOTA_OUTPUT_TOKENS:-}
       QUOTA_MESSAGES: ${QUOTA_MESSAGES:-}
+      SUMMARIES_ENABLED: ${SUMMARIES_ENABLED:-}
+      STREAM_RESUME_GRACE_S: ${STREAM_RESUME_GRACE_S:-}
+      MAX_OPEN_JOBS: ${MAX_OPEN_JOBS:-}
+      BACKGROUND_INFERENCE_URL: ${BACKGROUND_INFERENCE_URL:-}
+      BACKGROUND_SLOTS: ${BACKGROUND_SLOTS:-}
       KNOWLEDGE_MAX_FILE_KB: ${KNOWLEDGE_MAX_FILE_KB:-}
       KNOWLEDGE_MAX_PROJECT_KB: ${KNOWLEDGE_MAX_PROJECT_KB:-}
       KNOWLEDGE_MAX_FILES: ${KNOWLEDGE_MAX_FILES:-}
@@ -178,6 +210,9 @@ services:
       GATEWAY_URL: http://gateway:8000
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
       SEARCH_URL: ${SEARCH_URL:-}
+      CTX_PER_SLOT: ${CTX_PER_SLOT:-4096}            # the summarizer must see the same window as the gateway
+      DEFAULT_MAX_TOKENS: ${DEFAULT_MAX_TOKENS:-}
+      SUMMARIES_ENABLED: ${SUMMARIES_ENABLED:-}
     depends_on:
       gateway: {condition: service_healthy}
     restart: unless-stopped

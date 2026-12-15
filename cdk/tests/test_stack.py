@@ -247,3 +247,34 @@ def test_deploys_drain_instead_of_cutting_answers(t):
     assert llama[0]["DeploymentConfiguration"]["MinimumHealthyPercent"] == 100
     assert llama[0]["DeploymentConfiguration"]["MaximumPercent"] == 200
     assert containers(t)["llama"]["StopTimeout"] == 120 and containers(t)["gateway"]["StopTimeout"] == 120
+
+
+def test_point_in_time_recovery_and_restore_path(t):
+    t.has_resource_properties("AWS::DynamoDB::Table", {
+        "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": True}})
+    restored = synth(table_name="mcc-restored-20261215")
+    restored.resource_count_is("AWS::DynamoDB::Table", 0)             # not created, not deleted with the stack
+    assert env_of(containers(restored)["gateway"])["TABLE_NAME"] == "mcc-restored-20261215"
+    assert env_of(containers(restored)["worker"])["TABLE_NAME"] == "mcc-restored-20261215"
+    policies = json.dumps(restored.find_resources("AWS::IAM::Policy"))
+    assert "table/mcc-restored-20261215/index/*" in policies            # GSI1/GSI2 queries allowed
+
+
+def test_worker_sees_the_same_window_as_the_gateway():
+    c = containers(synth(inference_slots=1))
+    assert env_of(c["worker"])["CTX_PER_SLOT"] == env_of(c["gateway"])["CTX_PER_SLOT"] == "16384"
+
+
+def test_optional_small_background_model():
+    assert "BACKGROUND_INFERENCE_URL" not in env_of(containers(synth())["gateway"])
+    t = synth(background_model="true")
+    c = containers(t)
+    assert env_of(c["gateway"])["BACKGROUND_INFERENCE_URL"] == "http://inference-small.mcc.local:8080"
+    assert env_of(c["llama_small"])["LLAMA_PARALLEL"] == "2" and env_of(c["llama_small"])["LLAMA_CTX"] == "8192"
+    assert env_of(c["small_model_fetcher"])["MODEL_KEY"] == "models/Qwen3.5-0.8B-Q4_K_M.gguf"
+    assert task_platforms(t)["llama_small"] == "ARM64"
+    assert len(t.find_resources("AWS::ECS::Service")) == 4
+    assert "SmallInferenceServiceName" in t.find_outputs("*")
+    small_td = [td["Properties"] for td in t.find_resources("AWS::ECS::TaskDefinition").values()
+                if td["Properties"]["ContainerDefinitions"][0]["Name"] == "small_model_fetcher"][0]
+    assert (small_td["Cpu"], small_td["Memory"]) == ("1024", "2048")

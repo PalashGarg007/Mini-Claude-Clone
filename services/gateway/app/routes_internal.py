@@ -20,24 +20,31 @@ from claude_common.llm_client import LlmError
 
 from .core import GenRequest, Stats, generate
 from .guards import record, rejected
-from .state import debug_access, get_state, internal_only
+from .state import debug_access, get_state, internal_only, log
 
 router = APIRouter()
 
 
 class InternalComplete(BaseModel):
     messages: List[dict] = Field(min_length=1)
-    max_tokens: int = Field(default=16, ge=1, le=256)
+    max_tokens: int = Field(default=16, ge=1, le=1024)
+    # title / summary: short, low temperature, no system prompt. job: an async /v1 request,
+    # treated like /v1/chat (system prompt, safety filter, normal temperature)
+    purpose: str = Field(default="title", pattern="^(title|summary|job)$")
 
 
 @router.get("/internal/capacity", dependencies=[Depends(internal_only)])
 async def capacity(request: Request):
     st = get_state(request)
     a = st.admission
+    paused = st.switches["pause_background"]
+    main_ok = st.llama_up and a.free_slots > 0 and a.queued_user == 0 and not paused
+    small_ok = bool(st.bg_llm and st.bg_up and st.bg_admission.free_slots > 0 and not paused)
+    # background_ok: the worker may take a model job now. A job that needs the main model while it
+    # is busy is simply put back with a delay (worker), so either model being free is enough.
     return {"free_slots": a.free_slots, "queued_user": a.queued_user, "llama_deferred": st.llama_deferred,
-            "llama_up": st.llama_up, "paused": st.switches["pause_background"],
-            "background_ok": st.llama_up and a.free_slots > 0 and a.queued_user == 0
-                             and not st.switches["pause_background"]}
+            "llama_up": st.llama_up, "paused": paused, "main_ok": main_ok, "small_model": st.bg_llm is not None,
+            "small_ok": small_ok, "background_ok": main_ok or small_ok}
 
 
 @router.post("/internal/complete", dependencies=[Depends(internal_only)])
@@ -45,17 +52,39 @@ async def internal_complete(body: InternalComplete, request: Request):
     st = get_state(request)
     if st.switches["pause_background"]:
         return JSONResponse({"error": "paused", "retryable": True}, status_code=503, headers={"Retry-After": "30"})
-    prompt_tokens = await st.llm.tokenize("\n".join(str(m.get("content", "")) for m in body.messages))
-    gr = GenRequest(route="internal", principal="worker", messages=body.messages, max_tokens=body.max_tokens,
-                    prompt_tokens=prompt_tokens + TEMPLATE_OVERHEAD * len(body.messages), priority=BACKGROUND,
-                    queue_timeout=5.0, apply_safety=False)
+    job = body.purpose == "job"
+    messages = ([{"role": "system", "content": st.system_prompt}] if job else []) + body.messages
+    max_tokens = min(body.max_tokens, st.s.max_tokens_cap if job else 256)
+    prompt_tokens = await st.llm.tokenize("\n".join(str(m.get("content", "")) for m in messages))
+    gr = GenRequest(route="internal", principal="worker", messages=messages, max_tokens=max_tokens,
+                    prompt_tokens=prompt_tokens + TEMPLATE_OVERHEAD * len(messages), priority=BACKGROUND,
+                    queue_timeout=5.0, apply_safety=job)
+    # titles and summaries go to the small model when there is one and it is up; jobs (user work)
+    # always use the main model. If the small model fails before any text, fall back to the main one.
+    use_small = not job and st.bg_llm is not None and st.bg_up
     stats = Stats()
-    parts = []
+    parts, blocked = [], False
+    temperature, thinking = (st.s.temperature, st.s.enable_thinking) if job else (0.3, False)
     try:
-        async for kind, value in generate(st.admission, st.llm, st.safety, gr, stats, st.s.long_prompt_tokens,
-                                          0.3, False):
-            if kind == "delta":
-                parts.append(value)
+        try:
+            if use_small:
+                async for kind, value in generate(st.bg_admission, st.bg_llm, st.safety, gr, stats,
+                                                  st.s.long_prompt_tokens, temperature, thinking):
+                    if kind == "delta":
+                        parts.append(value)
+        except LlmError as exc:
+            if parts or exc.kind not in ("unreachable", "loading", "interrupted"):
+                raise
+            log(event="small_model_fallback", reason=exc.kind)
+            st.bg_up, use_small, stats = False, False, Stats()
+        if not use_small:
+            async for kind, value in generate(st.admission, st.llm, st.safety, gr, stats, st.s.long_prompt_tokens,
+                                              temperature, thinking):
+                if kind == "delta":
+                    parts.append(value)
+                elif kind == "blocked":
+                    blocked = True
+                    break
     except Rejected as exc:
         raise rejected(exc)
     except LlmError as exc:
@@ -64,7 +93,7 @@ async def internal_complete(body: InternalComplete, request: Request):
         return JSONResponse({"error": exc.kind, "retryable": exc.retryable}, status_code=exc.status)
     stats.finish()
     record(st, "internal", stats, "ok")
-    return {"text": "".join(parts), **stats.public()}
+    return {"text": "".join(parts), "blocked": blocked, "model": "small" if use_small else "main", **stats.public()}
 
 
 # ---------------------------------------------------------------------- auth bootstrap
