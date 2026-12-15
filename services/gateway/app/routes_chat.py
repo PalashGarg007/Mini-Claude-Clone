@@ -34,7 +34,7 @@ from claude_common.llm_client import LlmError
 from claude_common.ratelimit import per_minute
 
 from .core import HEARTBEAT, GenRequest, Stats, Stopped, generate, with_heartbeat
-from .guards import record, refund_output, rejected, take_limits, too_many
+from .guards import check_quota, quota_view, record, refund_output, rejected, take_limits, too_many
 from .routes_knowledge import retrieve
 from .routes_projects import own_project, system_for
 from .state import current_user, get_state, log
@@ -104,12 +104,14 @@ async def usage(request: Request, chat_id: Optional[str] = None, user=Depends(cu
             limits.append({"kind": kind, "label": label, "unit": unit, "limit": int(limit),
                            "remaining": int(left), "full_in_s": round(max(0.0, burst - left) / rate, 1)})
     out = {"window_s": 60, "limits_enabled": s.limits_enabled, "limits": limits,
-           "max_tokens_per_answer": s.default_max_tokens, "ctx_per_slot": s.ctx_per_slot, "context": None}
+           "max_tokens_per_answer": s.default_max_tokens, "ctx_per_slot": s.ctx_per_slot, "context": None,
+           "quota": quota_view(st, await st.store.get_quota(user["sub"], s.quota_window_h * 3600)),
+           "today": (await st.store.usage_days(user["sub"], 1) or [None])[0]}
     if chat_id:
         chat = await _own_chat(st, user, chat_id)
-        history = await st.store.list_messages(chat_id)
+        history, older = await st.store.recent_messages(chat_id, s.ctx_per_slot)
         _, system_tokens, project = await system_for(st, user["sub"], chat)
-        out["context"] = context_usage(system_tokens, history, s.default_max_tokens, s.ctx_per_slot)
+        out["context"] = context_usage(system_tokens, history, s.default_max_tokens, s.ctx_per_slot, older=older)
         out["context"]["instructions"] = project["instructions_tokens"] if project else 0
         # excerpts from project files vary per message; this is the most they can take
         out["context"]["knowledge_max"] = s.knowledge_max_tokens if project and project["knowledge_files"] else 0
@@ -135,10 +137,13 @@ async def create_chat(body: NewChat, request: Request, user=Depends(current_user
 
 
 @router.get("/chats/{chat_id}")
-async def get_chat(chat_id: str, request: Request, user=Depends(current_user)):
+async def get_chat(chat_id: str, request: Request, before: Optional[str] = None, limit: int = 60,
+                   user=Depends(current_user)):
+    """The newest `limit` messages (or those before a message id) and whether earlier ones exist."""
     st = get_state(request)
     chat = await _own_chat(st, user, chat_id)
-    return {"chat": chat, "messages": await st.store.list_messages(chat_id), "streaming": chat_id in st.active}
+    messages, more = await st.store.messages_page(chat_id, before, min(max(limit, 1), 200))
+    return {"chat": chat, "messages": messages, "has_more": more, "streaming": chat_id in st.active}
 
 
 @router.patch("/chats/{chat_id}")
@@ -164,7 +169,7 @@ async def delete_chat(chat_id: str, request: Request, user=Depends(current_user)
         st.active[chat_id].put_nowait(("stop", None))
     if not await st.store.delete_chat(user["sub"], chat_id):
         raise HTTPException(status_code=404, detail="chat not found")
-    await st.events.publish("chat.deleted", sub=user["sub"], chat_id=chat_id)
+    await st.publish_tracked("chat.deleted", sub=user["sub"], chat_id=chat_id)
     return Response(status_code=204)
 
 
@@ -212,8 +217,10 @@ async def send_message(chat_id: str, body: SendBody, request: Request, user=Depe
     holder = "{}:{}".format(chat_id, secrets.token_hex(6))
     lease = False
     try:
+        await check_quota(st, sub)            # 5-hour window: refused before anything is admitted
         st.admission.check(USER)
-        history = await st.store.list_messages(chat_id)
+        # only the newest window can reach the model: read that much, not the whole chat
+        history, older = await st.store.recent_messages(chat_id, st.s.ctx_per_slot)
         if body.regenerate:
             while history and history[-1]["role"] == "assistant":
                 await st.store.delete_message(chat_id, history.pop()["message_id"])
@@ -226,10 +233,13 @@ async def send_message(chat_id: str, body: SendBody, request: Request, user=Depe
             new_tokens = await st.llm.tokenize(body.content)
 
         max_tokens = clamp_max_tokens(body.max_tokens, st.s.default_max_tokens, st.s.max_tokens_cap)
+        brownout = st.switches["brownout"]
+        if brownout:                         # overloaded: shorter answers, no passages -> more answers per slot
+            max_tokens = min(max_tokens, st.s.brownout_max_tokens)
         system_prompt, system_tokens, project = await system_for(st, sub, chat)   # + project instructions
         # project files: the best excerpts go in front of the question (this turn only; the
         # saved message keeps the user's own text). If they cannot fit, send without them.
-        block, used_sources = await retrieve(st, project, user_msg["content"])
+        block, used_sources = ("", []) if brownout else await retrieve(st, project, user_msg["content"])
         plan = None
         if block:
             asked = {"role": "user", "content": block + user_msg["content"]}
@@ -267,9 +277,9 @@ async def send_message(chat_id: str, body: SendBody, request: Request, user=Depe
     M.CONTEXT_DROPPED.inc(plan.dropped)
     gr = GenRequest(route="chat", principal=sub, messages=plan.messages, max_tokens=max_tokens,
                     prompt_tokens=plan.prompt_tokens, priority=USER, queue_timeout=st.s.queue_timeout_s)
-    first_exchange = not history and not body.regenerate and chat.get("title_source") == "auto"
+    first_exchange = not history and not older and not body.regenerate and chat.get("title_source") == "auto"
     return StreamingResponse(_chat_stream(st, sub, chat_id, body, gr, plan, user_msg, holder, first_exchange,
-                                          used_sources),
+                                          used_sources, older),
                              media_type="text/event-stream", headers=SSE_HEADERS)
 
 
@@ -281,7 +291,7 @@ async def _replay(result: dict):
 
 
 async def _chat_stream(st, sub, chat_id, body, gr: GenRequest, plan, user_msg, holder, first_exchange,
-                       used_sources=None):
+                       used_sources=None, older=False):
     control: asyncio.Queue = asyncio.Queue()
     st.active[chat_id] = control
     assistant_id = ulid()
@@ -296,7 +306,7 @@ async def _chat_stream(st, sub, chat_id, body, gr: GenRequest, plan, user_msg, h
 
     renewer = asyncio.create_task(renew())
     yield _sse({"type": "meta", "user_message_id": user_msg.get("message_id"), "assistant_message_id": assistant_id,
-                "dropped": plan.dropped, "prompt_tokens": plan.prompt_tokens, "budget": plan.budget,
+                "dropped": plan.dropped, "older": older, "prompt_tokens": plan.prompt_tokens, "budget": plan.budget,
                 "sources": used_sources or []})
     try:
         for attempt in (1, 2):   # attempt 2 only if llama says the context is exceeded before any text
@@ -366,11 +376,13 @@ async def _finalize(st, sub, chat_id, body, gr, stats, assistant_id, parts, stat
         else:
             await st.store.abort_idempotent(chat_id, body.client_msg_id)   # nothing generated: allow a retry
         await refund_output(st, sub, gr.max_tokens, stats.output_tokens)
+        if st.s.quota_enabled and (stats.output_tokens or text):
+            await st.store.add_usage(sub, stats.output_tokens, stats.prompt_tokens, 1, st.s.quota_window_h * 3600)
         ids = [i for i in (user_msg.get("message_id"), message and message["message_id"]) if i]
         if ids:
             await st.events.publish("message.completed", sub=sub, chat_id=chat_id, message_ids=ids)
         if first_exchange and message:
-            await st.events.publish("chat.created", sub=sub, chat_id=chat_id)
+            await st.publish_tracked("chat.created", sub=sub, chat_id=chat_id)
     except Exception as exc:  # noqa: BLE001
         log(event="finalize_failed", chat_id=chat_id, error=repr(exc)[:300])
     finally:

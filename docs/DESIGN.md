@@ -93,6 +93,9 @@ open http://localhost:8080
 |---|---|
 | `make up-all` | core stack + OpenSearch + Prometheus/Grafana (http://localhost:3000); the only target that turns chat search on (`SEARCH_URL`) |
 | `make reindex` | one-off backfill: index every existing chat into OpenSearch (chats written while search was off); safe to repeat |
+| `make preflight` | all tests + `cdk synth` + `make smoke-local`: everything checkable without AWS |
+| `make switch NAME=... VALUE=...` | runtime switches (no NAME = show them) |
+| `make aws-preflight` / `seed` / `aws-deploy` / `aws-smoke` / `aws-switch` / `aws-redrive` / `aws-sleep` / `aws-wake` / `aws-destroy` | the AWS steps (README section 7) |
 | `make test` | pytest: units, store (moto), thin client and gateway end to end with a fake llama-server, worker |
 | `make capacity` | `measure_throughput.py` → the Artillery numbers for the TAs (see below) |
 | `make loadtest` | course containment + collapse files, and a streaming TTFT ramp (1→16 users) |
@@ -114,9 +117,10 @@ open http://localhost:8080
 | `GET/POST /api/chats`, `GET/PATCH/DELETE /api/chats/{id}` | Bearer JWT | sidebar, history, rename, delete; `POST {project_id}` starts a chat in a project, `PATCH {project_id: id or null}` moves it |
 | `GET/POST /api/projects`, `GET/PATCH/DELETE /api/projects/{id}` | Bearer JWT | projects: name + instructions (exact tokens, 413 over `PROJECT_INSTRUCTIONS_MAX_TOKENS`); `GET` one = project + its chats + files; delete = project now, chats and files async |
 | `GET/POST /api/projects/{id}/files`, `DELETE /api/projects/{id}/files/{file_id}` | Bearer JWT | project files: upload `{name, content}` (UTF-8 text as JSON; 413 over the file or project cap, 409 over the file count, 415 binary) |
-| `POST /api/chats/{id}/messages` | Bearer JWT | send or regenerate; SSE `meta`/`delta`/`error`/`done` |
+| `GET /api/chats/{id}?before=&limit=` | Bearer JWT | newest `limit` (60) messages, or those before a message id, + `has_more` |
+| `POST /api/chats/{id}/messages` | Bearer JWT | send or regenerate; SSE `meta`/`delta`/`error`/`done`; 429 `quota` when the 5-hour window is used up |
 | `POST /api/chats/{id}/stop` | Bearer JWT | Stop backstop |
-| `GET /api/usage?chat_id=` | Bearer JWT | usage meter: per-minute limits left (buckets read without spending, time until full) and the chat's context window (`used`, `total`, `budget`, `dropped`, `instructions`, `knowledge_max`) |
+| `GET /api/usage?chat_id=` | Bearer JWT | usage meter: per-minute limits left (buckets read without spending, time until full) and the chat's context window (`used`, `total`, `budget`, `dropped`, `older`, `instructions`, `knowledge_max`), the 5-hour window (`quota`: used, limits, `resets_at`) and today's ledger row (`today`) |
 | `GET /api/search?q=` | Bearer JWT | OpenSearch, filtered by the caller's `sub` |
 | `/health`, `/ready`, `/metrics` | none | liveness, readiness (503 + Retry-After while the model loads), Prometheus |
 
@@ -194,13 +198,18 @@ curl -s localhost:8000/v1/chat -H "x-api-key: $(make -s apikey)" -H 'Content-Typ
 | idempotency | `CHAT#{chat_id}` | `IDEMP#{client_msg_id}` | `in_flight` with its own 2-min expiry, so a crashed gateway can't block retries; `done` replays |
 | rate bucket | `USER#{sub}` | `LIMIT#{rpm,itpm,otpm}` | tokens, last, version (optimistic concurrency) |
 | lease | `USER#{sub}` | `LEASE#{n}` | `expires_at`, renewed every 20 s while streaming; a crash frees itself (no leaked counters) |
+| quota window | `USER#{sub}` | `QUOTA` | `window_start`, out, inp, msgs (atomic ADD; a new window opens with the first answer after expiry) |
+| usage ledger | `USER#{sub}` | `USAGE#{yyyy-mm-dd}` | out, inp, msgs per UTC day, TTL 90 days |
+| outbox | `OUTBOX` | `{ms:013d}#{ulid}` | `event_type`, payload, attempts; deleted by the worker once handled |
+| switches | `CONFIG` | `SWITCHES` | the runtime switches (missing = defaults) |
 
 Why these keys:
 - The sidebar is one Query on GSI1, newest first.
 - A project's chats are one Query on GSI2, a **sparse** index: only chats in a project carry `GSI2PK`, so other chats cost nothing there. The projects list is one Query on `USER#{sub}` with `begins_with PROJECT#`.
 - A project's files and passages are one Query on its own partition, so the gateway loads a project's knowledge in one (paged) call.
 - Project instructions are appended to the system prompt and counted in the context budget, so they are capped (`PROJECT_INSTRUCTIONS_MAX_TOKENS`, default 500; the gateway refuses at startup a cap that leaves no room for a chat). A chat whose project was just deleted gets no instructions until the worker removes it.
-- Opening a chat is one Query on the chat's own partition.
+- Opening a chat is one Query on the chat's own partition, newest first, 60 messages a page.
+- **Sending reads only the window that fits:** newest-first until the messages' tokens cover one slot (4,096), so a 500-message chat costs the same as a short one. `meta.older` tells the UI that earlier messages exist and were not read.
 - Ownership is one GetItem.
 - ULIDs (monotonic within a process) sort messages by time.
 - Every boto3 call runs in a thread (`asyncio.to_thread`), so a slow DynamoDB call never stalls the other streams. A test checks the inter-token gap.
@@ -219,6 +228,24 @@ Why these keys:
 - **titles queue** (`chat.created`, maxReceiveCount 5): the worker **checks capacity first, then receives**. It generates the title through the gateway's `/internal/complete` at background priority, so there is one admission path and no race with users. Busy periods don't burn receive counts or push good jobs to the DLQ.
 - **events queue** (`message.completed`, `chat.deleted`, `project.deleted`, maxReceiveCount 3): indexing and deletes need no model. `project.deleted` removes each of the project's chats (meta first, then messages and search documents), then the project's files and passages; a redelivery after a crash finds the remaining ones in GSI2.
 - **Ordering safety:** the title write is conditional on `attribute_exists AND title_source = auto`, so it can't resurrect a deleted chat or overwrite a rename. Indexing skips deleted chats, and the document id is the message ULID, so redelivery doesn't duplicate.
+- **Outbox + sweeper (events that must not be lost):** `chat.created`, `chat.deleted` and `project.deleted` get an outbox item before they are published; the worker deletes it after handling the event. A third worker loop re-publishes items older than `OUTBOX_STALE_S` (300 s), up to `OUTBOX_MAX_ATTEMPTS` (5). Handlers are idempotent (a title job skips a chat that already has a title), so duplicates are harmless. `message.completed` is not tracked: `make reindex` rebuilds search instead.
+- **Dependency outages vs bad messages:** an OpenSearch connection error, 5xx or 429 is an outage, not a bad message. The worker sends a new copy with `DelaySeconds` 30 s, 2 min, 10 min, then 15 min (8 attempts, ~1.5 h) and deletes the original, so the SQS receive count never reaches the DLQ during an outage. After that the message fails normally and lands in the DLQ; `make aws-redrive` moves DLQ messages back after the fix.
+- **project.deleted** deletes each chat's meta at once (it leaves the sidebar), then publishes one tracked `chat.deleted` per chat, so messages and search documents are retried per chat.
+
+### Shutdown and deploys (drain)
+- **Gateway:** on SIGTERM (chained onto uvicorn's handler) it sets `draining`: `/health` and `/ready` return 503, and requests that start work (`/v1/chat`, chat sends, file uploads, `/internal/complete`) get 503 + Retry-After 2, which the UI and the worker retry. Streams already running finish (uvicorn graceful 100 s, ECS stop timeout 120 s). The ALB's deregistration delay is 180 s, longer than the longest answer.
+- **llama-server:** the entrypoint runs it in the background and traps SIGTERM: it polls `/slots` until no slot is busy (at most `LLAMA_DRAIN_S`, 100 s), then stops it. On AWS the service deploys 100/200, so the new task has loaded the model before the old one drains. Locally: `docker compose stop llama` 0.6 s into an answer, and the answer still completed (13 s drain).
+
+### Runtime switches (operations)
+One DynamoDB item, read by the gateway every `SWITCHES_POLL_S` (10 s); if DynamoDB is unreachable the last good copy stays. Flipped with `make switch NAME=... VALUE=...` (local) or `make aws-switch` (AWS credentials). There is deliberately no HTTP endpoint: no new admin surface.
+
+| Switch | Effect |
+|---|---|
+| `read_only` | every `/api` write (send, create, upload, rename, delete) gets 503 with the banner text; reading and Stop still work; the UI disables Send |
+| `pause_background` | `/internal/capacity` says no and `/internal/complete` returns 503: title jobs wait, every slot is for users |
+| `v1_open` | keyless `/v1/chat` on/off (OAuth and keys keep working) |
+| `brownout` | chat answers capped at `BROWNOUT_MAX_TOKENS` (256) and no project-file passages: more answers per slot under overload |
+| `banner` | a message at the top of the UI (via `/ready`, which the UI polls every 10 s) |
 
 ### Auth and limits
 - **Chat UI:** JWT, with user = `sub` (the base gateway trusted `user_id` from the body; the notebook's spoofing attack).
@@ -228,6 +255,7 @@ Why these keys:
   - `oauth`: `Authorization: Bearer` with an OAuth2 **client-credentials** token. Locally the gateway's `POST /oauth2/token` issues it (RS256, `scope=mini-claude/chat`, 1 h). On AWS the same request goes to the Cognito domain's `/oauth2/token` (app client with a secret + resource server). The verifier is the same strict one, plus two checks: the client must be an allowed machine client (never the UI's client) and the scope must match. Machine and UI tokens are not interchangeable.
   - `open`: no credential, for the professor's keyless curl and Artillery files. Every caller shares one `open` principal (its rate-limit bucket), admission control still applies, and `V1_OPEN_CIDRS` can restrict it to the graders' addresses (behind an ALB, the last `X-Forwarded-For` entry, with `TRUST_X_FORWARDED_FOR=true`). A credential that is sent is still checked: a wrong key is a 401, never a silent fall-back to anonymous.
 - **Origin verify** (the CloudFront secret header) applies only to `/api` and `/auth`, the browser's paths. The TAs hit the ALB directly for `/v1/chat` and `/debug/*`.
+- **5-hour usage window (chat UI only):** checked before an answer is admitted (429 `quota` with `reset_at` and Retry-After; the UI shows the reset time and does not auto-retry), charged when the answer ends (so the last answer of a window may run slightly over). `QUOTA_WINDOW_H` 5, `QUOTA_MESSAGES` 200, `QUOTA_OUTPUT_TOKENS` 60000 (0 = no cap). Never applied to `/v1/chat` principals, so grading load tests are unaffected.
 
 ### Safety (course Break D)
 - **Architectural fix, the default:** no secret in the system prompt, so there is nothing to leak.
@@ -237,7 +265,7 @@ Why these keys:
 
 ## Testing
 
-`make test` runs 115 tests in about 65 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
+`make test` runs 162 tests in about 85 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
 
 | Suite | Covers |
 |---|---|
@@ -249,6 +277,11 @@ Why these keys:
 | `test_usage.py` | limits from the environment (empty = default), nonsense limits refused at startup; usage meter: login required, fresh user = all full, one message lowers rpm/itpm and refunds otpm, context matches trimming, someone else's chat = 404, limits off |
 | `test_projects.py` | login required, ownership (another user's project = 404), rename keeps instructions, instructions reach the system prompt and add exactly their tokens to the prompt and the usage meter, edits apply to the next message, over the cap = 413 (and the old instructions stay), project limit, move in/out/to someone else's project, newest first, delete removes only the project's chats (worker), old tables get GSI2, a cap with no room stops startup |
 | `test_knowledge.py` | chunking keeps every character, BM25 finds the matching passage and nothing for unrelated or stopword-only questions, the file name counts, the token budget, the version-keyed cache; upload/list/delete and ownership, path stripped from the name, caps (file 413, project 413, count 409, binary 415, empty 422), passages reach the model in front of this question only (not the system prompt, not saved, not replayed), sources saved on the answer, deleting a file stops it being used at once, chats outside the project never see it, usage shows the room for passages, deleting the project deletes its files, settings that leave no room stop startup |
+| `test_preflight.py` | the gateway starts with the stack's exact settings inside a simulated ECS task (default, 1 slot, search off, 15 s ALB, retuned limits); a missing secret stops it; worker settings; a context too small per slot is refused |
+| `test_robustness.py` | drain: open stream finishes, new work 503 + Retry-After, `/health` 503; search outage re-queued with a delay, not dead-lettered, and dead-lettered after the last attempt; outbox cleared when handled, sweeper re-publishes a lost title event and a lost project delete, gives up after max attempts; only the fitting window is read, the UI pages older messages, a long chat sends only what fits and says so |
+| `test_switches.py` | parsing and defaults; read-only blocks writes but not reads or Stop; keyless `/v1` switched off while keys work; pause background + brownout (max_tokens 256); last good copy kept when DynamoDB fails |
+| `test_quota.py` | the window opens, accumulates and expires; the ledger; a UI user is stopped at the limit (429 `quota`, Retry-After ≈ 5 h, retries refused too), other users and `/v1/chat` are not; usage shows an unopened window; nonsense quota settings stop startup |
+| `cdk/tests/test_stack.py` | 19 template tests: the pre-flight findings above, plus secrets only via Secrets Manager, no local-only setting in any task, Cognito clients, optional search, model bucket read-only and required, circuit breakers, drain (deregistration 180 s, llama 100/200 with a 120 s stop timeout), course outputs, log retention |
 | `test_worker.py` | title end to end, rename wins, no capacity → no receive (no DLQ), index + delete, late index after delete, failing handler → DLQ, reindex backfills every user's chats and a second run does not duplicate |
 
 ---
@@ -376,14 +409,51 @@ Measured with the preset (`results/sim-*`):
 | EC2 c7g.xlarge + ECS capacity provider | ~0.145 | faster warm restarts (model on EBS) | best per $ | ASG/AMI to own |
 | GPU g4dn.xlarge | ~0.53 | slow (big image + driver) | 5–10× | overkill for 2B |
 
-Plan:
-- **Model:** S3 bucket outside the stack + the existing init container (S3 → task volume). EFS is rejected, because page-ins over NFS slow the first tokens.
-- **Network:** S3 gateway VPC endpoint (no NAT fees for the model pull). Gateway → llama via Cloud Map DNS (no internal ALB idle timeout in the stream path, and about $16/mo saved). Public ALB idle timeout 300 s.
-- **Data and events:** DynamoDB table (GSI1 sidebar + GSI2 project chats, TTL), two SQS queues with DLQ alarms, OpenSearch t3.small behind `-c search=true`.
-- **Auth and UI:** Cognito (self sign-up). The UI on S3 + CloudFront, with `/api/*` → ALB using CachingDisabled + forwarded `Authorization` and an origin-verify secret from Secrets Manager.
-- **`/v1/chat` access:** `V1_AUTH=oauth,open`. Open keeps the professor's keyless files working; OAuth uses a Cognito app client with a secret (client-credentials grant) and a resource server scope `mini-claude/chat`, its client id passed as `OAUTH_CLIENT_IDS`.
-- **Config:** the OAuth client secret and the origin-verify secret in Secrets Manager, tunables in SSM.
-- **Teardown:** `make aws-destroy`.
+**Built (`cdk/stack.py`, stack `Week12ClaudeCloneStack`), not yet deployed:**
+
+```
+Browser --HTTPS--> CloudFront --> S3 (UI files)
+                      | /api/*  /auth/*  /ready  (CachingDisabled, Authorization forwarded, + X-Origin-Verify)
+                      v
+TAs / Artillery --> public ALB :80 (idle 300 s; /internal/* and /metrics -> 404) --> gateway (Fargate ARM, 1 task)
+                        gateway --> inference.mcc.local:8080 (Cloud Map; no ALB in the stream path)
+                        gateway --> DynamoDB, SQS (events + titles, DLQs), OpenSearch (SigV4), Cognito JWKS (NAT)
+worker (Fargate ARM) <-- SQS ; --> gateway.mcc.local:8000/internal/* ; --> DynamoDB, OpenSearch
+inference task: model_fetcher (S3 -> /models, must exit 0) --> llama-server (container health check /health)
+```
+
+| Piece | AWS resource | Notes |
+|---|---|---|
+| network | VPC, 2 AZ, 1 NAT, S3 + DynamoDB gateway endpoints | the model pull and every DynamoDB call skip the NAT |
+| llama-server | Fargate 4 vCPU / 8 GB ARM64 (`-c inference_arch=amd64`), Cloud Map `inference` | only the gateway's security group reaches :8080; 100/200 deploys (no downtime; the old task drains its slots), stop timeout 120 s |
+| gateway | Fargate 0.5 vCPU / 1 GB ARM64, exactly 1 task, ALB target (deregistration 180 s), Cloud Map `gateway` | 100/200 deploys (no downtime; the old task drains), stop timeout 120 s > uvicorn graceful 100 s |
+| worker | Fargate 0.25 vCPU / 0.5 GB ARM64 | reaches the gateway over Cloud Map with the internal token |
+| data | DynamoDB on demand (PK/SK, GSI1, GSI2, TTL `ttl`); SQS events (3 receives) + titles (5), visibility 120 s, DLQs | same as `create_table` / `local_setup` (tested) |
+| search | OpenSearch 2.17, one t3.small in the VPC, HTTPS, signed requests from the two task roles | `-c search=false` removes it |
+| auth | Cognito user pool (email sign-in, self sign-up), web client (no secret, password + refresh), load-test client (secret, client credentials, scope `mini-claude/chat`), Cognito domain (token URL) | `OAUTH_CLIENT_IDS` = the load-test client |
+| UI | private S3 bucket + CloudFront (OAC), files deployed with `no-cache` | nginx is not used on AWS |
+| secrets | Secrets Manager: `INTERNAL_TOKEN`, `ORIGIN_VERIFY_SECRET` (generated) | passed as ECS secrets, never plain env |
+| ops | CloudWatch log groups (7 days), dashboard `INFO7375-Week12-ClaudeClone` (EMF slots/queue, ALB), alarms (DLQ depth, 5xx, no healthy gateway); circuit breakers with rollback on all 3 services | |
+
+Every container's settings come from one function, `cdk/task_env.py`. Course `-c` keys and output names are kept (`PublicAlbDns`, `ClusterName`, `GatewayServiceName`, `InferenceServiceName`, `DashboardUrl`); our own outputs add `WebUrl`, `UserPoolId`, `WebClientId`, `LoadTestClientId`, `OAuthTokenUrl`, `OAuthScope`, `TableName` (switches), `EventsDlqArn` / `TitlesDlqArn` (redrive). Extra gateway settings (limit retuning) go in `-c gateway_env='{"LIMIT_RPM":"10"}'`; local-only settings are refused there.
+
+**Pre-flight findings and the test that guards each:**
+
+| Would have broken on AWS | Fix | Test |
+|---|---|---|
+| UI calls `/ready` and `/auth/*`, not only `/api/*` | CloudFront behaviors for all three | `test_cloudfront_sends_every_gateway_path_the_ui_uses_to_the_alb`, `test_ui_paths_in_app_js_are_all_covered` |
+| uvicorn keep-alive 75 s < ALB idle 300 s (random 502s) | `UVICORN_KEEP_ALIVE_S` = idle + 10 | `test_alb_idle_timeout_and_uvicorn_keep_alive` |
+| ALB health on `/ready` would kill the gateway during every cold start | target group checks `/health` | `test_alb_checks_health_not_ready_and_hides_internal` |
+| `/internal/*` reachable through the ALB | ALB rule: 404 | same test |
+| gateway slots / window could disagree with llama | both from `inference_slots` / `inference_ctx` | `test_slots_and_window_come_from_the_same_keys_as_llama` |
+| course stack is x86-only | ARM64 everywhere, inference switchable | `test_everything_runs_on_arm64_and_inference_can_switch` |
+| table without GSI2 breaks project pages | table built to match `create_table` | `test_table_matches_the_code_that_uses_it` |
+| title job (60 s) longer than queue visibility | visibility 120 s | `test_queues_match_local_setup_and_outlast_a_title_job` |
+| missing secret in ECS fell back to the dev token | gateway refuses to start | `test_a_missing_secret_stops_the_gateway_in_ecs` |
+
+Also: `tests/test_preflight.py` starts the real gateway with the stack's exact settings in a simulated ECS task (default, Break A, search off, Break C, retuned limits), and `scripts/aws_smoke.py` runs 13 end-to-end checks (`make smoke-local` now, `make aws-smoke` after the deploy). `scripts/aws_preflight.py` (`make aws-preflight`) checks the account read-only: credentials, `cdk bootstrap`, the model in S3, the OpenSearch service-linked role, the Fargate vCPU quota, Docker arm64 builds, a budget alarm.
+
+**Deploy steps:** README section 7.
 
 **Cost estimate (us-east-1, on demand):**
 
@@ -417,8 +487,10 @@ services/web/                   UI (index.html, app.js, styles.css, vendor/) + n
 infra/local/                    Prometheus, Grafana dashboard, ALB-like idle-timeout proxy (Break C)
 load-test/                      course containment + collapse (with x-api-key), TTFT ramp + processor.js
 scripts/                        measure_throughput, break_scenarios (course), break_local (H-K), llm_auth (key/OAuth),
-                                 run_evidence.sh, summarize_artillery, seed (S3 upload)
-tests/                          fake_llama + 115 tests
+                                 run_evidence.sh, summarize_artillery, seed (S3 upload), aws_preflight, aws_smoke
+tests/                          fake_llama + 143 tests
+cdk/                            stack.py (AWS), task_env.py (every container's settings), app.py, tests/ (19)
+.github/workflows/ci.yml        CI: tests on Linux + Windows, cdk synth, compose/script/line-ending checks, make.ps1 parse
 make.ps1                        Windows PowerShell port of the Makefile (results go to results/windows/)
 results/                        evidence from machine A (macOS); results/windows/ from machine B (Windows)
 ```

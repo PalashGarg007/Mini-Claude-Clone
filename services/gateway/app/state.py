@@ -16,6 +16,7 @@ from claude_common.knowledge import IndexCache
 from claude_common.llm_client import LlmClient, SimFaults
 from claude_common.safety import make_safety_filter
 from claude_common.search import SearchClient
+from claude_common import switches as SW
 from claude_common.store import Store, make_table
 
 COURSE_SYSTEM_PROMPT = ("You are Capstone, a concise and helpful assistant. "
@@ -52,6 +53,8 @@ class State:
         self.oauth_client_ids = set(self.oauth_clients) | methods(settings.oauth_client_ids)
         self.emf = M.Emf(settings.emit_emf, settings.metric_namespace)
         self.active: Dict[str, asyncio.Queue] = {}    # chat_id -> control queue (Stop button)
+        self.draining = False                         # SIGTERM: finish open streams, take no new work
+        self.switches = dict(SW.DEFAULTS)             # runtime switches (claude_common/switches.py)
         self.knowledge = IndexCache(8)                # project_id -> BM25 index of its files
         self._knowledge_header_tokens: Optional[int] = None
         self._system_tokens: Optional[int] = None
@@ -61,6 +64,30 @@ class State:
         if self.s.demo_secret_in_prompt:   # course Break D demo only
             return COURSE_SYSTEM_PROMPT.format(secret=self.s.safety_secret)
         return self.s.system_prompt
+
+    async def refresh_switches(self) -> None:
+        try:
+            new = await asyncio.to_thread(SW.read, self.store.t)
+        except Exception as exc:  # noqa: BLE001 - keep the last good copy
+            log(event="switches_read_failed", error=type(exc).__name__)
+            return
+        if new != self.switches:
+            log(event="switches_changed", old=self.switches, new=new)
+            self.switches = new
+
+    async def poll_switches(self) -> None:
+        while True:
+            await self.refresh_switches()
+            await asyncio.sleep(self.s.switches_poll_s)
+
+    async def publish_tracked(self, event_type: str, **payload) -> None:
+        """Publish an event that must not be lost: an outbox item first (the worker's sweeper
+        re-publishes it if the event never gets handled), then SQS."""
+        try:
+            payload["outbox"] = await self.store.put_outbox(event_type, payload)
+        except Exception as exc:  # noqa: BLE001 - still publish; only the safety net is missing
+            log(event="outbox_write_failed", type=event_type, error=repr(exc)[:200])
+        await self.events.publish(event_type, **payload)
 
     async def system_tokens(self) -> int:
         if self._system_tokens is None:
@@ -120,6 +147,11 @@ def check_limits(s: Settings) -> None:
     if s.knowledge_max_file_kb > s.knowledge_max_project_kb:
         raise RuntimeError("KNOWLEDGE_MAX_FILE_KB ({}) is above KNOWLEDGE_MAX_PROJECT_KB ({})".format(
             s.knowledge_max_file_kb, s.knowledge_max_project_kb))
+    if s.quota_enabled and (s.quota_window_h <= 0 or s.quota_output_tokens < 0 or s.quota_messages < 0):
+        raise RuntimeError("QUOTA_WINDOW_H must be > 0, QUOTA_OUTPUT_TOKENS and QUOTA_MESSAGES >= 0 (0 = no cap)")
+    if s.quota_enabled and 0 < s.quota_output_tokens < s.default_max_tokens:
+        raise RuntimeError("QUOTA_OUTPUT_TOKENS ({}) is below DEFAULT_MAX_TOKENS ({}): one answer would use it up".format(
+            s.quota_output_tokens, s.default_max_tokens))
     if s.limits_enabled and s.otpm < s.default_max_tokens:
         raise RuntimeError("LIMIT_OTPM ({}) is below DEFAULT_MAX_TOKENS ({}): no answer could ever start".format(
             s.otpm, s.default_max_tokens))
@@ -131,6 +163,11 @@ def build_state(settings: Settings, http: httpx.AsyncClient) -> State:
     if SimFaults.from_settings(settings).enabled and running_in_ecs():
         raise RuntimeError("SIM_* fault injection is a local tool and is refused inside ECS")
     check_limits(settings)
+    if running_in_ecs():   # both come from Secrets Manager on AWS; a missing one must not fall back silently
+        if settings.internal_token in ("", "dev-internal-token"):
+            raise RuntimeError("INTERNAL_TOKEN must come from Secrets Manager inside ECS (got the dev default)")
+        if not settings.origin_verify:
+            raise RuntimeError("ORIGIN_VERIFY_SECRET must be set inside ECS (CloudFront -> ALB check)")
     unknown = methods(settings.v1_auth) - {"key", "oauth", "open"}
     if unknown or not methods(settings.v1_auth):
         raise RuntimeError("V1_AUTH must list key, oauth and/or open (got {!r})".format(settings.v1_auth))
@@ -206,6 +243,8 @@ async def v1_principal(request: Request, x_api_key: Optional[str] = Header(defau
         except httpx.HTTPError:
             raise HTTPException(status_code=503, detail="identity provider unreachable")
         return "oauth:" + claims["client_id"]
+    if "open" in st.v1_methods and not st.switches["v1_open"]:
+        raise _unauthorized(st, "keyless access is switched off right now; use an OAuth token")
     if "open" in st.v1_methods:
         if not ip_allowed(client_ip(request, st.s.trust_forwarded_for), st.s.v1_open_cidrs):
             raise HTTPException(status_code=403, detail="this address may not use the open endpoint")

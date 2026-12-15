@@ -86,6 +86,59 @@ oauth-token:  ## print an OAuth2 client-credentials access token for /v1/chat (A
 token:  ## print a dev JWT for user "dev" (for curl against /api)
 	@curl -s $(GATEWAY)/auth/dev-login -H 'Content-Type: application/json' -d '{"username":"dev"}' | $(PY) -c "import sys,json;print(json.load(sys.stdin)['token'])"
 
+# ---------------------------------------------------------------- AWS (Phase 3)
+# The stack: cdk/stack.py. Every SPEC value is a -c key, e.g. `make aws-deploy STACK_ARGS="-c search=false"`.
+# No make variable may start with CDK: `export` hands them to the cdk CLI, which reads CDK* env vars as options.
+RUN_CDK    := cd cdk && cdk
+STACK_CTX     = -c model_bucket=$(MODEL_BUCKET) $(STACK_ARGS)
+MODEL_KEY  ?= models/Qwen3.5-2B-Q4_K_M.gguf
+OUTPUTS    := $(RESULTS)/aws-outputs.json
+STACK_OUT   = $(shell jq -r '.Week12ClaudeCloneStack.$(1)' $(OUTPUTS) 2>/dev/null)
+
+switch:  ## runtime switches, local: `make switch` shows them, `make switch NAME=read_only VALUE=true` sets one
+	$(COMPOSE) exec -T gateway python3 -m claude_common.switches $(if $(NAME),set $(NAME) "$(VALUE)",show)
+
+aws-switch:  ## the same on AWS (your credentials): make aws-switch NAME=banner VALUE="Back at 14:00"
+	PYTHONPATH=services/common $(PY) -m claude_common.switches --table $(call STACK_OUT,TableName) $(if $(NAME),set $(NAME) "$(VALUE)",show)
+
+cdk-synth:  ## synthesize the AWS stack (no AWS calls) and run the template tests
+	$(PY) -m pytest -q cdk/tests tests/test_preflight.py
+	$(RUN_CDK) synth -q -c model_bucket=$(or $(MODEL_BUCKET),example-models) $(STACK_ARGS)
+
+preflight:  ## everything checkable before a deploy: all tests + cdk synth + local smoke test
+	$(PY) -m pytest -q
+	$(RUN_CDK) synth -q -c model_bucket=$(or $(MODEL_BUCKET),example-models) $(STACK_ARGS)
+	$(PY) scripts/aws_smoke.py --local
+
+smoke-local:  ## smoke test against docker compose (same checks as aws-smoke)
+	$(PY) scripts/aws_smoke.py --local
+
+aws-preflight:  ## read-only AWS account checks (credentials, bootstrap, model, quotas); uses YOUR credentials
+	$(PY) scripts/aws_preflight.py --bucket "$(MODEL_BUCKET)" --key "$(MODEL_KEY)"
+
+seed:  ## upload the GGUF to s3://MODEL_BUCKET/MODEL_KEY (once)
+	$(PY) scripts/seed.py --file $(MODEL_DIR)/$(MODEL_FILE) --bucket $(MODEL_BUCKET) --key $(MODEL_KEY)
+
+aws-deploy:  ## cdk deploy (builds the ARM64 images; ~20-25 min the first time); outputs -> results/aws-outputs.json
+	@test -n "$(MODEL_BUCKET)" || (echo "set MODEL_BUCKET in .env (see make seed)"; exit 1)
+	$(RUN_CDK) deploy --require-approval never $(STACK_CTX) --outputs-file ../$(OUTPUTS)
+
+aws-smoke:  ## smoke test the deployed stack (creates and deletes a throwaway Cognito user)
+	$(PY) scripts/aws_smoke.py --test-user
+
+aws-sleep:  ## scale llama-server to 0 overnight (the biggest cost; ALB and NAT still bill)
+	aws ecs update-service --cluster $(call STACK_OUT,ClusterName) --service $(call STACK_OUT,InferenceServiceName) --desired-count 0 --query service.desiredCount
+
+aws-wake:  ## scale llama-server back to 1 (cold start ~2 min)
+	aws ecs update-service --cluster $(call STACK_OUT,ClusterName) --service $(call STACK_OUT,InferenceServiceName) --desired-count 1 --query service.desiredCount
+
+aws-redrive:  ## after fixing the cause: move dead-lettered jobs back to their queues (SQS message move)
+	aws sqs start-message-move-task --source-arn $(call STACK_OUT,EventsDlqArn) --query TaskHandle
+	aws sqs start-message-move-task --source-arn $(call STACK_OUT,TitlesDlqArn) --query TaskHandle
+
+aws-destroy:  ## delete the whole stack (the model bucket is outside it and stays)
+	$(RUN_CDK) destroy --force $(STACK_CTX)
+
 # ---------------------------------------------------------------- test + measure
 test:  ## unit + integration tests (fake llama, moto) and CDK template tests
 	$(PY) -m pytest -q
@@ -141,6 +194,6 @@ break-J:  ## memory pressure: Q8_0-sized settings under a tight memory limit
 break-K:  ## cold-cache stampede after a llama restart
 	$(PY) scripts/break_local.py stampede
 
-.PHONY: help env venv download-model up up-all up-open up-aws-sim wait down logs ps reindex apikey token oauth-token \
+.PHONY: help env venv download-model up up-all up-open up-aws-sim wait down logs ps reindex switch aws-switch cdk-synth preflight smoke-local aws-preflight seed aws-deploy aws-smoke aws-sleep aws-wake aws-redrive aws-destroy apikey token oauth-token \
         test capacity loadtest bench \
         break-A break-B break-C break-D break-H break-I break-J break-K

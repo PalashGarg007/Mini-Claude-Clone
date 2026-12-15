@@ -61,6 +61,8 @@ button { font: inherit; color: inherit; }
 /* ---------- usage meter */
 .usage { display: flex; flex-direction: column; gap: 7px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
 .usage-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 500; }
+.window-head { margin-top: 8px; }
+#usage-window { display: flex; flex-direction: column; gap: 7px; }
 .usage-row { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
 .usage-label { display: flex; justify-content: space-between; gap: 8px; }
 .meter { height: 5px; border-radius: 999px; background: var(--border); overflow: hidden; }
@@ -110,9 +112,11 @@ pre:hover .copy-code { opacity: 1; }
 .meta-row .tag { border: 1px solid var(--border); border-radius: 6px; padding: 0 6px; }
 .meta-row .tag.warn { color: var(--warn); border-color: var(--warn); }
 .meta-row .tag.err { color: var(--danger); border-color: var(--danger); }
+.messages > .earlier { display: block; margin: 12px auto; }
 .notice { font-size: 12px; color: var(--muted); text-align: center; margin: 10px auto; }
 
 .banner { max-width: 760px; margin: 0 auto 8px; width: calc(100% - 32px); padding: 8px 12px; border-radius: 10px; background: var(--accent-soft); font-size: 13px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.banner.info { background: color-mix(in srgb, var(--warn) 16%, var(--bg)); }
 .banner.error { background: color-mix(in srgb, var(--danger) 15%, var(--bg)); }
 
 /* ---------- projects */

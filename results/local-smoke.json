@@ -1,0 +1,67 @@
+[
+  {
+    "check": "web page",
+    "ok": true,
+    "detail": "HTTP 200"
+  },
+  {
+    "check": "auth config through the front door",
+    "ok": true,
+    "detail": "local"
+  },
+  {
+    "check": "model ready",
+    "ok": true,
+    "detail": "after 0 s"
+  },
+  {
+    "check": "debug slots (course notebook)",
+    "ok": true,
+    "detail": "4 slots"
+  },
+  {
+    "check": "/v1/chat keyless refused (no open)",
+    "ok": true,
+    "detail": "HTTP 401"
+  },
+  {
+    "check": "/v1/chat bad token is 401",
+    "ok": true,
+    "detail": "HTTP 401"
+  },
+  {
+    "check": "/v1/chat with a client-credentials token",
+    "ok": true,
+    "detail": "token HTTP 200, chat HTTP 200"
+  },
+  {
+    "check": "stream an answer through the front door",
+    "ok": true,
+    "detail": "23 deltas, 0 pings, 0.7 s"
+  },
+  {
+    "check": "auto title (SQS -> worker -> gateway)",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "check": "search finds the new chat",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "check": "project file used as a source",
+    "ok": true,
+    "detail": "upload HTTP 201"
+  },
+  {
+    "check": "closing the stream frees the llama slot",
+    "ok": true,
+    "detail": "1.0 s"
+  },
+  {
+    "check": "deletes (project chats removed by the worker)",
+    "ok": true,
+    "detail": "[204, 204, 204]"
+  }
+]

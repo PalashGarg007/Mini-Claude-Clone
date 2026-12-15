@@ -45,6 +45,7 @@ services:
     ports:
       - "127.0.0.1:8090:8080"
     mem_limit: ${LLAMA_MEM_LIMIT:-4g}
+    stop_grace_period: 110s                       # the entrypoint drains busy slots first (LLAMA_DRAIN_S)
     cpus: ${LLAMA_CPUS:-0}                         # 0 = no cap; AWS simulation sets ~1.5 (README: replicate)
     restart: unless-stopped
     healthcheck:                                   # 503 while the model loads, 200 once ready
@@ -126,6 +127,12 @@ services:
       MAX_TOKENS_CAP: ${MAX_TOKENS_CAP:-}
       PROJECT_INSTRUCTIONS_MAX_TOKENS: ${PROJECT_INSTRUCTIONS_MAX_TOKENS:-}
       MAX_PROJECTS: ${MAX_PROJECTS:-}
+      SWITCHES_POLL_S: ${SWITCHES_POLL_S:-}
+      BROWNOUT_MAX_TOKENS: ${BROWNOUT_MAX_TOKENS:-}
+      QUOTA_ENABLED: ${QUOTA_ENABLED:-}
+      QUOTA_WINDOW_H: ${QUOTA_WINDOW_H:-}
+      QUOTA_OUTPUT_TOKENS: ${QUOTA_OUTPUT_TOKENS:-}
+      QUOTA_MESSAGES: ${QUOTA_MESSAGES:-}
       KNOWLEDGE_MAX_FILE_KB: ${KNOWLEDGE_MAX_FILE_KB:-}
       KNOWLEDGE_MAX_PROJECT_KB: ${KNOWLEDGE_MAX_PROJECT_KB:-}
       KNOWLEDGE_MAX_FILES: ${KNOWLEDGE_MAX_FILES:-}

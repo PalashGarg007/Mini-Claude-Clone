@@ -19,6 +19,11 @@ Ordering safety (SQS is at-least-once and unordered):
     redelivered message overwrites instead of duplicating.
 A handler that raises leaves the message on the queue; after maxReceiveCount attempts SQS
 moves it to the DLQ (alarmed on AWS).
+
+Sweeper (third loop): events that must not be lost (chat.created, chat.deleted,
+project.deleted) have an outbox item, deleted here once handled. Items older than
+OUTBOX_STALE_S were lost on the way (SQS down when the gateway published, or a crash):
+the sweeper publishes them again, up to OUTBOX_MAX_ATTEMPTS times.
 """
 import asyncio
 import json
@@ -30,7 +35,7 @@ import httpx
 
 from claude_common.config import Settings
 from claude_common.events import log as _log
-from claude_common.events import make_sqs, resolve_queue_url
+from claude_common.events import TITLE_EVENTS, make_sqs, resolve_queue_url
 from claude_common.search import SearchClient
 from claude_common.store import Store, make_table
 
@@ -50,6 +55,25 @@ def search_doc(sub: str, chat: dict, m: dict) -> dict:
 
 class Busy(Exception):
     """The gateway had no capacity: retry later, not a failure."""
+
+
+class SearchDown(Exception):
+    """OpenSearch unreachable or overloaded (connection error, 5xx, 429): a dependency outage,
+    not a bad message. Retried with a growing delay instead of burning the SQS receive count."""
+
+
+SEARCH_RETRY_DELAYS = (30, 120, 600, 900, 900, 900, 900, 900)   # s, ~1.5 h in all; SQS caps a delay at 900 s
+
+
+async def _search(call):
+    try:
+        return await call
+    except httpx.TransportError as exc:
+        raise SearchDown(type(exc).__name__) from exc
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code >= 500 or exc.response.status_code == 429:
+            raise SearchDown("HTTP {}".format(exc.response.status_code)) from exc
+        raise
 
 
 def clean_title(raw: str, fallback: str) -> str:
@@ -72,7 +96,7 @@ class Worker:
         self.http = http
         self.search = search
         self.stopping = False
-        self.processed = {"titles": 0, "indexed": 0, "deleted": 0, "busy": 0, "failed": 0}
+        self.processed = {"titles": 0, "indexed": 0, "deleted": 0, "busy": 0, "failed": 0, "republished": 0}
 
     # ------------------------------------------------------------------ gateway calls
     async def has_capacity(self) -> bool:
@@ -96,9 +120,9 @@ class Worker:
     async def handle_title(self, ev: dict) -> str:
         sub, chat_id = ev["sub"], ev["chat_id"]
         chat = await self.store.get_chat(sub, chat_id)
-        if not chat or chat["title_source"] != "auto":
+        if not chat or chat["title_source"] != "auto" or chat["title"] != "New chat":
             return "skipped"
-        msgs = await self.store.list_messages(chat_id)
+        msgs, _ = await self.store.messages_page(chat_id, limit=4, oldest_first=True)   # the first exchange
         first_user = next((m["content"] for m in msgs if m["role"] == "user"), "")
         first_answer = next((m["content"] for m in msgs if m["role"] == "assistant"), "")
         if not first_user:
@@ -119,9 +143,10 @@ class Worker:
             if not chat:
                 return "skipped"                      # deleted meanwhile: never index ghosts
             wanted = set(ev.get("message_ids") or [])
-            for m in await self.store.list_messages(ev["chat_id"]):
+            recent, _ = await self.store.messages_page(ev["chat_id"], limit=20)      # the new ones are the newest
+            for m in recent:
                 if m["message_id"] in wanted and m["content"]:
-                    await self.search.index_message(m["message_id"], search_doc(ev["sub"], chat, m))
+                    await _search(self.search.index_message(m["message_id"], search_doc(ev["sub"], chat, m)))
                     self.processed["indexed"] += 1
             return "indexed"
         if kind == "chat.deleted":
@@ -132,11 +157,12 @@ class Worker:
         if kind == "project.deleted":
             if await self.store.get_project(ev["sub"], ev["project_id"]):
                 return "skipped"
-            # meta first (the chat leaves the sidebar), then its messages and documents. A
-            # redelivery after a crash half-way finds the remaining chats in GSI2 and goes on.
+            # meta first (the chat leaves the sidebar at once), then one tracked chat.deleted per
+            # chat for its messages and search documents, so a search outage retries per chat.
+            # A redelivery after a crash finds the remaining chats in GSI2 and goes on.
             for chat_id in await self.store.all_project_chat_ids(ev["project_id"]):
                 await self.store.delete_chat(ev["sub"], chat_id)
-                await self._purge_chat(ev["sub"], chat_id)
+                await self.publish_tracked("chat.deleted", sub=ev["sub"], chat_id=chat_id)
             self.processed["deleted"] += await self.store.delete_partition("PROJECT#" + ev["project_id"])  # files
             return "deleted"
         if kind == "chat.created":                    # misrouted: handle anyway
@@ -144,9 +170,9 @@ class Worker:
         return "ignored"
 
     async def _purge_chat(self, sub: str, chat_id: str) -> None:
-        n = await self.store.delete_chat_items(chat_id)
+        n = await self.store.delete_chat_items(chat_id)        # idempotent: a retry repeats it harmlessly
         if self.search.enabled:
-            await self.search.delete_chat(sub, chat_id)
+            await _search(self.search.delete_chat(sub, chat_id))
         self.processed["deleted"] += n
 
     # ------------------------------------------------------------------ SQS plumbing
@@ -166,11 +192,29 @@ class Worker:
         ev = json.loads(msg["Body"])
         try:
             outcome = await handler(ev)
+            if ev.get("outbox"):
+                await self.store.delete_outbox(ev["outbox"])      # handled: no need to re-publish
             await self._delete(url, msg)
         except Busy:
             self.processed["busy"] += 1
             await self._retry_later(url, msg, 15)
             outcome = "busy"
+        except SearchDown as exc:
+            attempt = int(ev.get("search_attempt", 0))
+            if attempt >= len(SEARCH_RETRY_DELAYS):        # down for hours: let SQS move it to the DLQ
+                self.processed["failed"] += 1
+                outcome = "failed"
+                log(event="search_down_giving_up", type=ev.get("type"), chat_id=ev.get("chat_id"), error=str(exc))
+            else:
+                # a NEW message with a delay (the receive count starts again), then drop this one
+                again = dict(ev, search_attempt=attempt + 1)
+                await asyncio.to_thread(self.sqs.send_message, QueueUrl=url, MessageBody=json.dumps(again),
+                                        DelaySeconds=SEARCH_RETRY_DELAYS[attempt])
+                await self._delete(url, msg)
+                self.processed["search_retry"] = self.processed.get("search_retry", 0) + 1
+                outcome = "search_retry"
+                log(event="search_down_retry", type=ev.get("type"), chat_id=ev.get("chat_id"), error=str(exc),
+                    attempt=attempt + 1, delay_s=SEARCH_RETRY_DELAYS[attempt])
         except Exception as exc:  # noqa: BLE001 - left on the queue; SQS redrives to the DLQ
             self.processed["failed"] += 1
             outcome = "failed"
@@ -192,6 +236,39 @@ class Worker:
         for m in msgs:
             await self.process(self.events_url, m, self.handle_event)
         return len(msgs)
+
+    async def publish_tracked(self, event_type: str, **payload) -> None:
+        payload["outbox"] = await self.store.put_outbox(event_type, payload)
+        url = self.titles_url if event_type in TITLE_EVENTS else self.events_url
+        body = json.dumps({"type": event_type, "ts": time.time(), **payload})
+        await asyncio.to_thread(self.sqs.send_message, QueueUrl=url, MessageBody=body)
+
+    async def sweep_once(self, now: float = None) -> int:
+        """Re-publish events whose outbox item is older than OUTBOX_STALE_S (lost on the way)."""
+        n = 0
+        for item in await self.store.stale_outbox(self.s.outbox_stale_s, now):
+            if item["attempts"] + 1 >= self.s.outbox_max_attempts:
+                await self.store.delete_outbox(item["sk"])
+                log(event="outbox_gave_up", type=item["event_type"], attempts=item["attempts"] + 1, **item["payload"])
+                continue
+            payload = {k: v for k, v in item["payload"].items() if k != "outbox"}
+            payload["outbox"] = await self.store.put_outbox(item["event_type"], payload, item["attempts"] + 1, now)
+            url = self.titles_url if item["event_type"] in TITLE_EVENTS else self.events_url
+            body = json.dumps({"type": item["event_type"], "ts": time.time(), **payload})
+            await asyncio.to_thread(self.sqs.send_message, QueueUrl=url, MessageBody=body)
+            await self.store.delete_outbox(item["sk"])
+            self.processed["republished"] += 1
+            log(event="outbox_republished", type=item["event_type"], attempt=item["attempts"] + 1)
+            n += 1
+        return n
+
+    async def sweep_loop(self):
+        while not self.stopping:
+            try:
+                await self.sweep_once()
+            except Exception as exc:  # noqa: BLE001
+                log(event="sweep_error", error=repr(exc)[:200])
+            await asyncio.sleep(self.s.sweep_interval_s)
 
     async def titles_loop(self):
         while not self.stopping:
@@ -231,7 +308,7 @@ async def main():
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, lambda: setattr(w, "stopping", True))
         log(event="startup", gateway=s.gateway_url, search=search.enabled, events=events_url, titles=titles_url)
-        await asyncio.gather(w.titles_loop(), w.events_loop())
+        await asyncio.gather(w.titles_loop(), w.events_loop(), w.sweep_loop())
 
 
 if __name__ == "__main__":

@@ -67,7 +67,7 @@ def plan_context(system_prompt: str, system_tokens: int, history: List[dict], ne
 
 
 def context_usage(system_tokens: int, history: List[dict], max_tokens: int, ctx_per_slot: int,
-                  margin: int = DEFAULT_MARGIN) -> dict:
+                  margin: int = DEFAULT_MARGIN, older: bool = False) -> dict:
     """How full a chat's context window is, for the UI meter. Same arithmetic as
     plan_context, for the next (still empty) user message:
       used     tokens the next prompt would carry (system + the history that still fits)
@@ -78,8 +78,9 @@ def context_usage(system_tokens: int, history: List[dict], max_tokens: int, ctx_
     total = fixed + sum(int(m.get("tokens") or 0) + TEMPLATE_OVERHEAD for m in history)
     plan = plan_context("", system_tokens, history, {"role": "user", "content": ""}, 0, max_tokens,
                         ctx_per_slot, margin)
+    # older: the chat has earlier messages than the ones read (only the newest window is read)
     return {"used": plan.prompt_tokens, "total": total, "budget": budget, "ctx_per_slot": ctx_per_slot,
-            "max_tokens": max_tokens, "dropped": plan.dropped}
+            "max_tokens": max_tokens, "dropped": plan.dropped, "older": older}
 
 
 PROJECT_HEADER = ("\n\nProject instructions. The user wrote these for every chat in this project; "

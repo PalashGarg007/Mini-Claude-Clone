@@ -11,7 +11,7 @@ const state = {
   config: null, token: null, username: null, refreshToken: null,
   chats: [], current: null, messages: [], streaming: null, searchTimer: null, usage: null,
   projects: [], project: null, projectChats: [], instrMax: 500,   // project = the open project page
-  files: [], fileLimits: null,
+  files: [], fileLimits: null, hasMore: false,       // hasMore: the chat has earlier messages not loaded yet
 };
 
 // ------------------------------------------------------------------ API
@@ -36,9 +36,11 @@ async function httpError(res) {
   try {
     const body = await res.json();
     detail = typeof body.detail === "string" ? body.detail : (body.detail && (body.detail.detail || body.detail.reason)) || body.error || detail;
+    var reason = (body.detail && body.detail.reason) || body.error, resetAt = body.detail && body.detail.reset_at;
   } catch (_) { /* not JSON */ }
   const err = new Error(detail || "HTTP " + res.status);
   err.status = res.status;
+  err.reason = reason; err.resetAt = resetAt;
   err.retryAfter = Number(res.headers.get("Retry-After")) || 0;
   return err;
 }
@@ -230,6 +232,7 @@ async function openChat(chatId) {
   const data = await json("/api/chats/" + chatId);
   state.current = data.chat;
   state.messages = data.messages;
+  state.hasMore = !!data.has_more;
   state.project = null;
   $("#search").value = "";
   renderChatList(); renderMessages(); refreshUsage();
@@ -342,9 +345,21 @@ async function deleteChat(chat) {
   await loadChats(); await refreshProjectView();
 }
 
+async function loadEarlier() {
+  const chat = state.current, first = state.messages.find((m) => m.message_id && !m.message_id.startsWith("pending-"));
+  if (!chat || !first) return;
+  const box = $("#messages"), fromBottom = box.scrollHeight - box.scrollTop;
+  const data = await json("/api/chats/" + chat.chat_id + "?before=" + encodeURIComponent(first.message_id));
+  if (!state.current || state.current.chat_id !== chat.chat_id) return;
+  state.messages = data.messages.concat(state.messages);
+  state.hasMore = !!data.has_more;
+  renderMessages();
+  box.scrollTop = box.scrollHeight - fromBottom;     // keep the view where it was
+}
+
 function newChat() {
   if (state.streaming) stopGeneration();
-  state.current = null; state.messages = []; state.project = null;
+  state.current = null; state.messages = []; state.project = null; state.hasMore = false;
   renderChatList(); renderMessages(); refreshUsage();
   $("#input").focus();
 }
@@ -572,6 +587,12 @@ function renderMessages() {
   box.querySelectorAll(".msg, .notice").forEach((n) => n.remove());
   $("#empty").hidden = state.messages.length > 0 || !!state.streaming;
   const lastAssistant = [...state.messages].reverse().find((m) => m.role === "assistant");
+  if (state.hasMore && state.current) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "btn btn-small notice earlier"; b.textContent = "Show earlier messages";
+    b.onclick = () => loadEarlier().catch((e) => banner(e.message, "error"));
+    box.appendChild(b);
+  }
   for (const m of state.messages) box.appendChild(messageNode(m, m === lastAssistant));
   scrollDown(true);
 }
@@ -702,6 +723,7 @@ async function send({ regenerate = false, text = null, attempt = 0, clientMsgId 
     });
     if (!res.ok) {
       const err = await httpError(res);
+      if (err.reason === "quota" || err.reason === "read_only") throw err;      // hours, or maintenance: no auto-retry
       if (err.status === 429 || err.status === 503) retry = { after: err.retryAfter || 3, reason: err.message };
       else throw err;
     } else {
@@ -710,6 +732,7 @@ async function send({ regenerate = false, text = null, attempt = 0, clientMsgId 
       for await (const ev of sseEvents(res)) {
         if (ev.type === "meta") {
           if (ev.dropped > 0) notice(ev.dropped + " earlier message" + (ev.dropped > 1 ? "s are" : " is") + " not in the model's context window.");
+          else if (ev.older) notice("Earlier messages are not in the model's context window.");
           const um = state.messages.find((m) => m.message_id === "pending-" + id);
           if (um && ev.user_message_id) um.message_id = ev.user_message_id;
           if (ev.sources && ev.sources.length) node.insertBefore(sourcesRow(ev.sources), node.querySelector(".meta-row"));
@@ -729,7 +752,7 @@ async function send({ regenerate = false, text = null, attempt = 0, clientMsgId 
       }
     }
   } catch (e) {
-    if (e.name !== "AbortError") banner(e.message || "Request failed", "error");
+    if (e.name !== "AbortError") banner(e.reason === "quota" ? quotaText(e.resetAt) : (e.message || "Request failed"), "error");
   } finally {
     state.streaming = null;
     setStreaming(false);
@@ -749,7 +772,7 @@ async function send({ regenerate = false, text = null, attempt = 0, clientMsgId 
   if (retry) banner("The model is still busy. Please try again in a minute.", "error");
   try {
     const data = await json("/api/chats/" + chatId);   // the server is the source of truth
-    if (state.current && state.current.chat_id === chatId) { state.current = data.chat; state.messages = data.messages; renderMessages(); }
+    if (state.current && state.current.chat_id === chatId) { state.current = data.chat; state.messages = data.messages; state.hasMore = !!data.has_more; renderMessages(); }
   } catch (_) {
     if (finalMsg) { state.messages.push(finalMsg); renderMessages(); }
   }
@@ -832,6 +855,10 @@ function meterRow(label, value, frac, title) {
   return row;
 }
 
+const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const quotaText = (resetAt) => "You've reached the usage limit for this 5-hour window."
+  + (resetAt ? " It resets at " + clock(resetAt) + "." : "");
+
 function renderUsage(u) {
   const box = $("#usage"), ctx = $("#context-meter");
   box.hidden = !u || !u.limits_enabled;
@@ -847,14 +874,34 @@ function renderUsage(u) {
     list.appendChild(meterRow(l.label, fmtTokens(l.remaining) + " / " + fmtTokens(l.limit) + " left", frac, title));
   }
   $("#usage-reset").textContent = refill > 0 ? "Fully refilled in " + Math.ceil(refill) + " s" : "All limits available";
+  const q = u.quota, win = $("#usage-window");
+  win.textContent = "";
+  if (q && q.enabled) {                                        // the 5-hour window (like Claude's usage limit)
+    const head = document.createElement("div");
+    head.className = "usage-head window-head";
+    const a = document.createElement("span"); a.textContent = "This " + q.window_h + "-hour window";
+    const b = document.createElement("span"); b.className = "muted";
+    b.textContent = q.resets_at ? "resets " + clock(q.resets_at) : "starts with your next message";
+    head.append(a, b);
+    win.appendChild(head);
+    for (const [label, v] of [["Messages", q.messages], ["Output tokens", q.output_tokens]]) {
+      if (!v.limit) continue;
+      const left = Math.max(0, v.limit - v.used);
+      win.appendChild(meterRow(label, fmtTokens(left) + " / " + fmtTokens(v.limit) + " left", left / v.limit,
+                                label + ": " + v.used + " used in this window" + (u.today ? "; today: " + u.today.messages + " messages, "
+                                + fmtTokens(u.today.output_tokens) + " output tokens" : "")));
+    }
+  }
   if (u.context) {
     const c = u.context, frac = c.used / c.budget;
-    ctx.className = "context-meter" + (c.dropped > 0 || frac >= 0.95 ? " full" : frac >= 0.75 ? " warn" : "");
+    const trimmed = c.dropped > 0 || c.older;
+    ctx.className = "context-meter" + (trimmed || frac >= 0.95 ? " full" : frac >= 0.75 ? " warn" : "");
     ctx.querySelector(".meter > span").style.width = Math.min(1, frac) * 100 + "%";
     const m = ctx.querySelector(".meter");
     m.setAttribute("aria-valuemax", String(c.budget)); m.setAttribute("aria-valuenow", String(c.used));
     ctx.querySelector(".ctx-label").textContent = "Context " + fmtTokens(c.used) + " / " + fmtTokens(c.budget)
-      + (c.dropped > 0 ? " · " + c.dropped + " older message" + (c.dropped > 1 ? "s" : "") + " trimmed" : "");
+      + (c.dropped > 0 ? " · " + c.dropped + " older message" + (c.dropped > 1 ? "s" : "") + " trimmed"
+         : c.older ? " · older messages trimmed" : "");
     ctx.title = "This chat uses " + c.total + " tokens. Each message can carry " + c.budget + " tokens of history ("
       + c.ctx_per_slot + "-token window minus " + c.max_tokens + " reserved for the answer). Older messages are trimmed beyond that."
       + (c.instructions ? " Project instructions take " + c.instructions + " of them." : "")
@@ -877,6 +924,11 @@ async function pollStatus() {
     const j = await r.json();
     el.className = "model-status " + (r.ok ? "ready" : "loading");
     el.querySelector(".label").textContent = r.ok ? "Model ready · " + j.free_slots + " free slot" + (j.free_slots === 1 ? "" : "s") : "Model loading…";
+    // runtime switches: an operator message, and read-only maintenance
+    const sys = $("#sysbanner"), text = j.banner || (j.read_only ? "Read-only maintenance: you can read your chats, but not send or change anything right now." : "");
+    sys.textContent = text; sys.hidden = !text;
+    $("#send").disabled = !!j.read_only;
+    $("#send").title = j.read_only ? "Read-only maintenance" : "";
   } catch (_) {
     el.className = "model-status down";
     el.querySelector(".label").textContent = "Gateway unreachable";

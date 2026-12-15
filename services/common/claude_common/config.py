@@ -63,6 +63,8 @@ class Settings:
     knowledge_max_tokens: int = field(default_factory=lambda: _int("KNOWLEDGE_MAX_TOKENS", 800))
     knowledge_top_k: int = field(default_factory=lambda: _int("KNOWLEDGE_TOP_K", 3))
     ping_interval_s: float = field(default_factory=lambda: _float("PING_INTERVAL_S", 15.0))
+    switches_poll_s: float = field(default_factory=lambda: _float("SWITCHES_POLL_S", 10.0))       # runtime switches
+    brownout_max_tokens: int = field(default_factory=lambda: _int("BROWNOUT_MAX_TOKENS", 256))
     json_heartbeat_s: float = field(default_factory=lambda: _float("JSON_HEARTBEAT_S", 5.0))
 
     # per-principal limits (token buckets, DynamoDB)
@@ -75,6 +77,11 @@ class Settings:
     v1_rpm: float = field(default_factory=lambda: _float("LIMIT_V1_RPM", 600))
     v1_otpm: float = field(default_factory=lambda: _float("LIMIT_V1_OTPM", 200000))
     v1_itpm: float = field(default_factory=lambda: _float("LIMIT_V1_ITPM", 1000000))
+    # chat UI users only (never /v1/chat): a budget per 5-hour window, like Claude's usage limits
+    quota_enabled: bool = field(default_factory=lambda: _bool("QUOTA_ENABLED", True))
+    quota_window_h: float = field(default_factory=lambda: _float("QUOTA_WINDOW_H", 5))
+    quota_output_tokens: int = field(default_factory=lambda: _int("QUOTA_OUTPUT_TOKENS", 60000))   # 0 = no cap
+    quota_messages: int = field(default_factory=lambda: _int("QUOTA_MESSAGES", 200))               # 0 = no cap
     lease_ttl_s: int = field(default_factory=lambda: _int("LEASE_TTL_S", 60))
     lease_renew_s: float = field(default_factory=lambda: _float("LEASE_RENEW_S", 20))
     max_concurrent_per_user: int = field(default_factory=lambda: _int("MAX_CONCURRENT_PER_USER", 1))
@@ -138,6 +145,9 @@ class Settings:
     # worker
     gateway_url: str = field(default_factory=lambda: _env("GATEWAY_URL", "http://localhost:8000"))
     title_max_tokens: int = field(default_factory=lambda: _int("TITLE_MAX_TOKENS", 16))
+    outbox_stale_s: float = field(default_factory=lambda: _float("OUTBOX_STALE_S", 300))     # re-publish after
+    outbox_max_attempts: int = field(default_factory=lambda: _int("OUTBOX_MAX_ATTEMPTS", 5))
+    sweep_interval_s: float = field(default_factory=lambda: _float("SWEEP_INTERVAL_S", 60))
 
 
 def methods(raw: str) -> set:

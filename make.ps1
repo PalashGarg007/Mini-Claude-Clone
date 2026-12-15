@@ -180,6 +180,19 @@ function T-help {
         @('logs',           'follow gateway + worker + llama logs'),
         @('ps',             'list containers'),
         @('reindex',        'put chats written while search was off into OpenSearch (after up-all)'),
+        @('cdk-synth',      'synthesize the AWS stack (no AWS calls) + template tests'),
+        @('preflight',      'all tests + cdk synth + local smoke test, before any deploy'),
+        @('smoke-local',    'smoke test against docker compose'),
+        @('aws-preflight',  'read-only AWS account checks (uses YOUR credentials)'),
+        @('seed',           'upload the GGUF to S3 (MODEL_BUCKET)'),
+        @('aws-deploy',     'cdk deploy (~20-25 min first time)'),
+        @('aws-smoke',      'smoke test the deployed stack'),
+        @('aws-sleep',      'scale llama-server to 0'),
+        @('aws-wake',       'scale llama-server back to 1'),
+        @('aws-redrive',    'move dead-lettered jobs back to their queues'),
+        @('switch',         'runtime switches (NAME=... VALUE=...; no NAME = show)'),
+        @('aws-switch',     'runtime switches on AWS (your credentials)'),
+        @('aws-destroy',    'delete the stack (the model bucket stays)'),
         @('apikey',         'print the local /v1/chat API key'),
         @('oauth-token',    'print an OAuth2 client-credentials token for /v1/chat'),
         @('token',          'print a dev JWT for user "dev" (for calls to /api)'),
@@ -263,6 +276,54 @@ function T-down     { Compose ($Profiles + @('down', '--remove-orphans')) }
 function T-logs     { Compose @('logs', '-f', '--tail=50', 'gateway', 'worker', 'llama') }
 function T-ps       { Compose ($Profiles + @('ps')) }
 function T-reindex  { Compose @('exec', '-T', 'worker', 'python3', 'reindex.py') }
+
+# ------------------------------------------------------------------ AWS (Phase 3): same targets as the Makefile
+function Cdk([string[]]$ArgList) {
+    # cdk.json points at the macOS venv; on Windows pass this venv's python explicitly
+    Push-Location (Join-Path $Root 'cdk')
+    try { Exec 'cdk' (@('--app', "`"$Py`" app.py") + $ArgList) } finally { Pop-Location }
+}
+function Cdk-Ctx { $c = @('-c', ('model_bucket=' + (Get-Var 'MODEL_BUCKET'))); $x = Get-Var 'STACK_ARGS'; if ($x) { $c += $x.Split(' ', [StringSplitOptions]::RemoveEmptyEntries) }; return $c }
+function Stack-Out([string]$Name) { return (Get-Content 'results\aws-outputs.json' -Raw | ConvertFrom-Json).Week12ClaudeCloneStack.$Name }
+function Need-Bucket { if (-not (Get-Var 'MODEL_BUCKET')) { throw 'set MODEL_BUCKET in .env (see: .\make.ps1 seed)' } }
+
+function T-cdk-synth {
+    Need-Venv
+    Exec $Py @('-m', 'pytest', '-q', 'cdk/tests', 'tests/test_preflight.py')
+    Cdk @('synth', '-q', '-c', ('model_bucket=' + (Get-Var 'MODEL_BUCKET' 'example-models')))
+}
+function T-preflight {
+    Need-Venv
+    Exec $Py @('-m', 'pytest', '-q')
+    Cdk @('synth', '-q', '-c', ('model_bucket=' + (Get-Var 'MODEL_BUCKET' 'example-models')))
+    Exec $Py @('scripts\aws_smoke.py', '--local')
+}
+function T-smoke-local   { Need-Venv; Exec $Py @('scripts\aws_smoke.py', '--local') }
+function T-aws-preflight { Need-Venv; Exec $Py @('scripts\aws_preflight.py', '--bucket', (Get-Var 'MODEL_BUCKET'), '--key', (Get-Var 'MODEL_KEY' 'models/Qwen3.5-2B-Q4_K_M.gguf')) }
+function T-seed {
+    Need-Venv; Need-Bucket
+    $file = Join-Path (Get-Var 'MODEL_DIR' '.\models') (Get-Var 'MODEL_FILE' 'Qwen3.5-2B-Q4_K_M.gguf')
+    Exec $Py @('scripts\seed.py', '--file', $file, '--bucket', (Get-Var 'MODEL_BUCKET'), '--key', (Get-Var 'MODEL_KEY' 'models/Qwen3.5-2B-Q4_K_M.gguf'))
+}
+function T-aws-deploy  { Need-Venv; Need-Bucket; Cdk (@('deploy', '--require-approval', 'never') + (Cdk-Ctx) + @('--outputs-file', '..\results\aws-outputs.json')) }
+function T-aws-smoke   { Need-Venv; Exec $Py @('scripts\aws_smoke.py', '--test-user') }
+function T-aws-sleep   { Exec 'aws' @('ecs', 'update-service', '--cluster', (Stack-Out 'ClusterName'), '--service', (Stack-Out 'InferenceServiceName'), '--desired-count', '0', '--query', 'service.desiredCount') }
+function T-aws-wake    { Exec 'aws' @('ecs', 'update-service', '--cluster', (Stack-Out 'ClusterName'), '--service', (Stack-Out 'InferenceServiceName'), '--desired-count', '1', '--query', 'service.desiredCount') }
+function T-switch {
+    $a = @('exec', '-T', 'gateway', 'python3', '-m', 'claude_common.switches')
+    if (Get-Var 'NAME') { $a += @('set', (Get-Var 'NAME'), (Get-Var 'VALUE')) } else { $a += 'show' }
+    Compose $a
+}
+function T-aws-switch {
+    Need-Venv
+    $a = @('-m', 'claude_common.switches', '--table', (Stack-Out 'TableName'))
+    if (Get-Var 'NAME') { $a += @('set', (Get-Var 'NAME'), (Get-Var 'VALUE')) } else { $a += 'show' }
+    With-Env @{ PYTHONPATH = 'services\common' } { Exec $Py $a }
+}
+function T-aws-redrive {
+    foreach ($q in @('EventsDlqArn', 'TitlesDlqArn')) { Exec 'aws' @('sqs', 'start-message-move-task', '--source-arn', (Stack-Out $q), '--query', 'TaskHandle') }
+}
+function T-aws-destroy { Need-Venv; Cdk (@('destroy', '--force') + (Cdk-Ctx)) }
 
 function T-up-all {
     With-Env @{ SEARCH_URL = 'http://opensearch:9200' } { Compose ($Profiles + @('up', '-d', '--build')) }

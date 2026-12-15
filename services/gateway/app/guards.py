@@ -1,4 +1,7 @@
 """Pre-flight checks shared by the routes: per-principal token buckets and metrics recording."""
+import time
+from datetime import datetime, timezone
+
 from fastapi import HTTPException
 
 from claude_common import metrics as M
@@ -13,6 +16,34 @@ def too_many(reason: str, retry_after: float, detail: str = "") -> HTTPException
     return HTTPException(status_code=429, detail={"error": "rate_limited", "reason": reason, "detail": detail,
                                                  "retry_after": int(max(1, round(retry_after)))},
                          headers={"Retry-After": str(int(max(1, round(retry_after))))})
+
+
+async def check_quota(st, sub: str) -> None:
+    """5-hour window (chat UI only). Checked before an answer starts; the answer is charged
+    when it ends, so the last answer of a window may run a little over."""
+    s = st.s
+    if not s.quota_enabled:
+        return
+    q = await st.store.get_quota(sub, s.quota_window_h * 3600)
+    over = ((s.quota_output_tokens and q["out"] >= s.quota_output_tokens) or
+            (s.quota_messages and q["msgs"] >= s.quota_messages))
+    if over:
+        reset_at = float(q["window_start"]) + s.quota_window_h * 3600
+        retry = max(1, int(reset_at - time.time()))
+        M.REJECTIONS.labels("quota").inc()
+        raise HTTPException(status_code=429, headers={"Retry-After": str(retry)}, detail={
+            "error": "quota", "reason": "quota", "retry_after": retry,
+            "reset_at": datetime.fromtimestamp(reset_at, timezone.utc).isoformat(),
+            "detail": "you have used this {:g}-hour window's limit".format(s.quota_window_h)})
+
+
+def quota_view(st, q: dict) -> dict:
+    s = st.s
+    reset = (datetime.fromtimestamp(float(q["window_start"]) + s.quota_window_h * 3600, timezone.utc).isoformat()
+             if q["window_start"] else None)
+    return {"enabled": s.quota_enabled, "window_h": s.quota_window_h, "resets_at": reset,
+            "output_tokens": {"used": q["out"], "limit": s.quota_output_tokens},
+            "messages": {"used": q["msgs"], "limit": s.quota_messages}}
 
 
 def rejected(exc: Rejected) -> HTTPException:

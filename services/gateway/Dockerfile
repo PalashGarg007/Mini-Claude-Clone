@@ -12,5 +12,7 @@ EXPOSE 8000
 # ONE uvicorn worker on purpose: admission control (the slot semaphore) lives in this
 # process; N workers would admit N x slots (the Week 3 per-worker pool problem).
 # Scale with tasks only together with the llama-side requests_deferred guard.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", \
-     "--timeout-keep-alive", "75", "--timeout-graceful-shutdown", "100"]
+# Keep-alive must be LONGER than the load balancer's idle timeout (ALB: 300 s on AWS), or the
+# ALB reuses a connection uvicorn already closed and the client gets a random 502. The CDK
+# stack sets UVICORN_KEEP_ALIVE_S = alb_idle_timeout_s + 10. `exec` keeps SIGTERM going to uvicorn.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --timeout-keep-alive ${UVICORN_KEEP_ALIVE_S:-75} --timeout-graceful-shutdown ${UVICORN_GRACEFUL_S:-100}"]

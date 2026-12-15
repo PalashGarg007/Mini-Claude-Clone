@@ -9,10 +9,18 @@
                 so a slow model load never makes the ALB kill healthy gateways)
   /ready        readiness: llama-server is loaded; 503 + Retry-After while it is not
   /metrics      Prometheus
+
+Drain mode: on SIGTERM (ECS stopping the task, `docker compose stop`) the gateway stops
+taking NEW generations (503 + Retry-After 2, so the UI and the worker retry and land on
+the new task) and reports /health 503, while answers already streaming finish. Without it,
+the old and the new gateway would both admit work during a deploy, each counting 4 slots.
 """
 import asyncio
 import contextlib
 import hmac
+import re
+import signal
+import threading
 from contextlib import asynccontextmanager
 
 import httpx
@@ -28,6 +36,24 @@ from .state import build_state, log
 # Only the browser's paths come through CloudFront; the TAs load-test the ALB directly
 # (/v1/chat, /debug/*), so the origin check must not apply to them.
 ORIGIN_CHECKED = ("/api/", "/auth/")
+# requests that start a new generation (or a long write): refused while draining
+STARTS_WORK = re.compile(r"^/(v1/chat|internal/complete|api/chats/[^/]+/messages|api/projects/[^/]+/files)$")
+
+
+def drain_on_sigterm(st) -> None:
+    """Chain onto uvicorn's SIGTERM handler: mark the gateway draining, then let uvicorn
+    run its normal graceful shutdown (it waits up to UVICORN_GRACEFUL_S for open streams)."""
+    if threading.current_thread() is not threading.main_thread():
+        return                                   # tests run the app in a thread: no signals there
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def on_term(sig, frame):
+        if not st.draining:
+            st.draining = True
+            log(event="draining", active_streams=len(st.active), admitted=st.admission.in_use)
+        if callable(previous):
+            previous(sig, frame)
+    signal.signal(signal.SIGTERM, on_term)
 
 
 @asynccontextmanager
@@ -36,7 +62,10 @@ async def lifespan(app: FastAPI):
     http = httpx.AsyncClient(limits=httpx.Limits(max_connections=200, max_keepalive_connections=50))
     st = build_state(settings, http)
     app.state.mcc = st
+    drain_on_sigterm(st)
+    await st.refresh_switches()
     poller = asyncio.create_task(st.poll_metrics())
+    switch_poller = asyncio.create_task(st.poll_switches())
     if st.search.enabled:
         with contextlib.suppress(Exception):
             await st.search.ensure_index()
@@ -48,6 +77,7 @@ async def lifespan(app: FastAPI):
         log(event="WARNING_sim_faults_on", detail="SIM_* fault injection is active: local AWS simulation only")
     yield
     poller.cancel()
+    switch_poller.cancel()
     await http.aclose()
 
 
@@ -70,6 +100,17 @@ class OriginVerify:
             mcc = getattr(scope["app"].state, "mcc", None)
             secret = mcc.s.origin_verify if mcc else ""
             path = scope.get("path", "")
+            if mcc is not None and mcc.draining and scope.get("method") == "POST" and STARTS_WORK.match(path):
+                await JSONResponse({"error": "draining", "detail": "this gateway is shutting down; retry",
+                                    "retryable": True}, status_code=503,
+                                   headers={"Retry-After": "2"})(scope, receive, send)
+                return
+            if (mcc is not None and mcc.switches["read_only"] and path.startswith("/api/")
+                    and scope.get("method") in ("POST", "PATCH", "PUT", "DELETE") and not path.endswith("/stop")):
+                await JSONResponse({"error": "read_only", "retryable": True,
+                                    "detail": mcc.switches["banner"] or "read-only maintenance: chats can be read, not changed"},
+                                   status_code=503, headers={"Retry-After": "60"})(scope, receive, send)
+                return
             if secret and path.startswith(ORIGIN_CHECKED):
                 presented = dict(scope.get("headers") or []).get(b"x-origin-verify", b"").decode()
                 if not hmac.compare_digest(presented, secret):
@@ -82,17 +123,22 @@ app.add_middleware(OriginVerify)
 
 
 @app.get("/health")
-async def health():
+async def health(request: Request):
+    if request.app.state.mcc.draining:          # the load balancer stops sending new requests here
+        return JSONResponse({"status": "draining"}, status_code=503)
     return {"status": "ok"}
 
 
 @app.get("/ready")
 async def ready(request: Request):
     st = request.app.state.mcc
+    if st.draining:
+        return JSONResponse({"status": "draining"}, status_code=503, headers={"Retry-After": "2"})
+    notice = {"banner": st.switches["banner"], "read_only": st.switches["read_only"]}   # shown by the UI
     code = await st.llm.health()
     if code == 200:
-        return {"status": "ready", "free_slots": st.admission.free_slots}
-    return JSONResponse({"status": "loading" if code == 503 else "unreachable"}, status_code=503,
+        return {"status": "ready", "free_slots": st.admission.free_slots, **notice}
+    return JSONResponse({"status": "loading" if code == 503 else "unreachable", **notice}, status_code=503,
                         headers={"Retry-After": "10"})
 
 

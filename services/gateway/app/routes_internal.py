@@ -35,12 +35,16 @@ async def capacity(request: Request):
     st = get_state(request)
     a = st.admission
     return {"free_slots": a.free_slots, "queued_user": a.queued_user, "llama_deferred": st.llama_deferred,
-            "llama_up": st.llama_up, "background_ok": st.llama_up and a.free_slots > 0 and a.queued_user == 0}
+            "llama_up": st.llama_up, "paused": st.switches["pause_background"],
+            "background_ok": st.llama_up and a.free_slots > 0 and a.queued_user == 0
+                             and not st.switches["pause_background"]}
 
 
 @router.post("/internal/complete", dependencies=[Depends(internal_only)])
 async def internal_complete(body: InternalComplete, request: Request):
     st = get_state(request)
+    if st.switches["pause_background"]:
+        return JSONResponse({"error": "paused", "retryable": True}, status_code=503, headers={"Retry-After": "30"})
     prompt_tokens = await st.llm.tokenize("\n".join(str(m.get("content", "")) for m in body.messages))
     gr = GenRequest(route="internal", principal="worker", messages=body.messages, max_tokens=body.max_tokens,
                     prompt_tokens=prompt_tokens + TEMPLATE_OVERHEAD * len(body.messages), priority=BACKGROUND,

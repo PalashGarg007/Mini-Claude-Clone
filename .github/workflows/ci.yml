@@ -1,0 +1,85 @@
+# CI: every push and pull request, on Linux and Windows (the two machines the team uses).
+# Nothing here needs AWS credentials or a model: the tests use a fake llama-server and moto,
+# and `cdk synth` only builds the CloudFormation template.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - uses: actions/setup-node@v4          # aws-cdk-lib (CDK template tests) runs on node
+        with:
+          node-version: "22"
+      - run: python -m pip install -r requirements-dev.txt
+      - name: pytest (gateway, worker, store, CDK template, AWS settings parity)
+        run: python -m pytest -q
+        env:
+          PYTHONUTF8: "1"
+
+  checks:
+    name: synth + static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: python -m pip install -r requirements-dev.txt && npm install -g aws-cdk@2
+      - name: cdk synth (the stack builds; no AWS account needed)
+        working-directory: cdk
+        run: cdk synth -q --app "python app.py" -c model_bucket=ci-models
+      - name: docker compose file is valid
+        run: docker compose config -q
+      - name: web UI script parses
+        run: node --check services/web/app.js
+      - name: shell scripts parse
+        run: for f in services/inference/entrypoint.sh $(git ls-files 'scripts/*.sh'); do sh -n "$f"; done
+      - name: line endings (the containers need LF; .gitattributes enforces it)
+        run: |
+          if git ls-files --eol | grep -E '^i/crlf' | grep -vE '\.ps1$'; then
+            echo "files above are committed with CRLF line endings"; exit 1
+          fi
+
+  powershell:
+    name: make.ps1 parses (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: parse make.ps1
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./make.ps1), [ref]$null, [ref]$errors)
+          if ($errors.Count) { $errors | ForEach-Object { Write-Error $_.ToString() }; exit 1 }
+          Write-Host "make.ps1: no parse errors"

@@ -11,6 +11,9 @@
                                                           knowledge_files/bytes (quota), knowledge_version
   project file  PROJECT#{id}      FILE#{file_id}          name, bytes, chunks, tokens, status processing|ready
   file chunk    PROJECT#{id}      CHUNK#{file_id}#{nnnnn} text, tokens
+  outbox        OUTBOX            {ms:013d}#{ulid}        event_type, payload, attempts (until the worker handled it)
+  quota window  USER#{sub}        QUOTA                   window_start, out, inp, msgs (5-hour usage window)
+  usage ledger  USER#{sub}        USAGE#{yyyy-mm-dd}      out, inp, msgs per UTC day (TTL 90 days)
   chat in a     (chat meta)       + project_id            GSI2PK=PROJECT#{project_id}, GSI2SK=UPD#{iso}#{chat_id}
   project
 
@@ -26,6 +29,7 @@ boto3 is synchronous. Every public coroutine runs the call in a worker thread
 every other user on the single-worker gateway (the Week 4 event-loop lesson).
 """
 import asyncio
+import json
 import time
 from decimal import Decimal
 from typing import List, Optional, Tuple
@@ -235,6 +239,76 @@ class Store:
     def _chat_exists(self, sub: str, chat_id: str) -> bool:
         return self._get_chat(sub, chat_id) is not None
 
+    # ================================================================== usage: quota window + ledger
+    def _get_quota(self, sub: str, window_s: float, now: Optional[float] = None) -> dict:
+        """The current window: {window_start, out, inp, msgs}; an expired or missing window is empty."""
+        t = time.time() if now is None else now
+        item = _plain(self.t.get_item(Key={"PK": "USER#" + sub, "SK": "QUOTA"}, ConsistentRead=True).get("Item") or {})
+        if not item or float(item.get("window_start", 0)) + window_s <= t:
+            return {"window_start": None, "out": 0, "inp": 0, "msgs": 0}
+        return {k: item.get(k, 0) for k in ("window_start", "out", "inp", "msgs")}
+
+    def _add_usage(self, sub: str, out: int, inp: int, msgs: int, window_s: float, now: Optional[float] = None) -> None:
+        """Charge one finished answer: to the 5-hour window (a new window starts with the first
+        answer after the old one expired) and to today's ledger row. Atomic counters (ADD)."""
+        t = time.time() if now is None else now
+        key = {"PK": "USER#" + sub, "SK": "QUOTA"}
+        values = {":o": int(out), ":i": int(inp), ":m": int(msgs)}
+        cut = Decimal(str(round(t - window_s, 3)))
+        for _ in range(3):
+            try:
+                self.t.update_item(Key=key, UpdateExpression="ADD #o :o, inp :i, msgs :m",
+                                   ConditionExpression="window_start > :cut", ExpressionAttributeNames={"#o": "out"},
+                                   ExpressionAttributeValues={**values, ":cut": cut})
+                break
+            except ClientError as exc:
+                if not _conditional_failed(exc):
+                    raise
+            try:      # no window, or it expired: this answer opens a new one
+                self.t.put_item(Item={**key, "window_start": Decimal(str(round(t, 3))), "out": int(out), "inp": int(inp),
+                                      "msgs": int(msgs), "ttl": int(t + window_s) + 3600},
+                                ConditionExpression="attribute_not_exists(PK) OR window_start <= :cut",
+                                ExpressionAttributeValues={":cut": cut})
+                break
+            except ClientError as exc:
+                if not _conditional_failed(exc):     # someone else opened it first: add to theirs
+                    raise
+        day = time.strftime("%Y-%m-%d", time.gmtime(t))
+        self.t.update_item(Key={"PK": "USER#" + sub, "SK": "USAGE#" + day},
+                           UpdateExpression="ADD #o :o, inp :i, msgs :m SET #ttl = :ttl",
+                           ExpressionAttributeNames={"#o": "out", "#ttl": "ttl"},
+                           ExpressionAttributeValues={**values, ":ttl": int(t) + 90 * 24 * 3600})
+
+    def _usage_days(self, sub: str, days: int = 7) -> List[dict]:
+        """The ledger: the last `days` UTC days with usage, newest first."""
+        resp = self.t.query(KeyConditionExpression=Key("PK").eq("USER#" + sub) & Key("SK").begins_with("USAGE#"),
+                            ScanIndexForward=False, Limit=days)
+        return [{"day": i["SK"][len("USAGE#"):], "output_tokens": int(i.get("out", 0)), "input_tokens": int(i.get("inp", 0)),
+                 "messages": int(i.get("msgs", 0))} for i in resp.get("Items", [])]
+
+    # ================================================================== outbox
+    # Publishing to SQS is best effort (a request never fails because SQS is down), so an
+    # event can be lost: a chat that never gets a title, or a deleted project whose chats
+    # stay. The gateway writes an outbox item BEFORE publishing; the worker deletes it once
+    # the event is handled; the worker's sweeper re-publishes items that are still there
+    # after OUTBOX_STALE_S. Handlers are idempotent, so a duplicate is harmless.
+    def _put_outbox(self, event_type: str, payload: dict, attempts: int = 0, now: Optional[float] = None) -> str:
+        t = time.time() if now is None else now
+        sk = "{:013d}#{}".format(int(t * 1000), ulid())
+        self.t.put_item(Item={"PK": "OUTBOX", "SK": sk, "event_type": event_type, "payload": json.dumps(payload),
+                              "attempts": attempts, "ttl": int(t) + 7 * 24 * 3600})
+        return sk
+
+    def _stale_outbox(self, older_than_s: float, now: Optional[float] = None, limit: int = 50) -> List[dict]:
+        t = time.time() if now is None else now
+        cutoff = "{:013d}".format(int((t - older_than_s) * 1000))
+        resp = self.t.query(KeyConditionExpression=Key("PK").eq("OUTBOX") & Key("SK").lt(cutoff), Limit=limit)
+        return [{"sk": i["SK"], "event_type": i["event_type"], "payload": json.loads(i["payload"]),
+                 "attempts": int(i.get("attempts", 0))} for i in resp.get("Items", [])]
+
+    def _delete_outbox(self, sk: str) -> None:
+        self.t.delete_item(Key={"PK": "OUTBOX", "SK": sk})
+
     # ================================================================== projects
     def _create_project(self, sub: str, name: str, instructions: str = "", instructions_tokens: int = 0) -> dict:
         project_id = ulid()
@@ -411,6 +485,44 @@ class Store:
                 break
             kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
         return [_msg_view(i) for i in items]
+
+    def _recent_messages(self, chat_id: str, token_budget: int, page: int = 25) -> Tuple[List[dict], bool]:
+        """The newest messages, oldest-first, until their tokens cover token_budget.
+
+        A prompt can never carry more than one slot's window, so the send path reads only
+        that much instead of the whole chat (a long chat stays as cheap as a short one).
+        Returns (messages, older): older = there are earlier messages that were not read."""
+        out, used = [], 0
+        kwargs = {"KeyConditionExpression": Key("PK").eq("CHAT#" + chat_id) & Key("SK").begins_with("MSG#"),
+                  "ScanIndexForward": False, "Limit": page}
+        while True:
+            resp = self.t.query(**kwargs)
+            items = resp.get("Items", [])
+            for i, item in enumerate(items):
+                if used >= token_budget:
+                    return list(reversed(out)), True
+                m = _msg_view(item)
+                out.append(m)
+                used += int(m.get("tokens") or 0) + 5
+            if "LastEvaluatedKey" not in resp:
+                return list(reversed(out)), False
+            if used >= token_budget:
+                return list(reversed(out)), True
+            kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+
+    def _messages_page(self, chat_id: str, before: Optional[str] = None, limit: int = 60,
+                       oldest_first: bool = False) -> Tuple[List[dict], bool]:
+        """One page of a chat for the UI: the newest `limit` messages (or those before a
+        message id), returned oldest-first, plus whether earlier ones exist. oldest_first=True
+        reads from the start instead (the worker's title job needs the first exchange)."""
+        cond = Key("PK").eq("CHAT#" + chat_id)
+        cond = cond & (Key("SK").between("MSG#", "MSG#" + before) if before else Key("SK").begins_with("MSG#"))
+        resp = self.t.query(KeyConditionExpression=cond, ScanIndexForward=oldest_first, Limit=limit + 1)
+        items = [i for i in resp.get("Items", []) if not before or i["SK"] != "MSG#" + before]
+        more = len(items) > limit
+        items = items[:limit]
+        msgs = [_msg_view(i) for i in items]
+        return (msgs if oldest_first else list(reversed(msgs))), more
 
     def _put_message(self, chat_id: str, role: str, content: str, tokens: int, status: str = "complete",
                      message_id: Optional[str] = None, extra: Optional[dict] = None) -> dict:

@@ -22,7 +22,7 @@ echo "{\"component\":\"inference\",\"event\":\"starting\",\"model\":\"${MODEL_PA
 # --no-context-shift : overflow is an explicit 400; the gateway owns context trimming
 # --flash-attn on    : required for a quantized V cache
 # --jinja + kwargs   : Qwen3.5 chat template, thinking OFF by default
-exec /app/llama-server \
+/app/llama-server \
   --model "${MODEL_PATH}" \
   --host 0.0.0.0 --port "${LLAMA_PORT}" \
   --parallel "${LLAMA_PARALLEL}" \
@@ -37,4 +37,28 @@ exec /app/llama-server \
   --metrics --slots \
   --jinja --chat-template-kwargs '{"enable_thinking":false}' \
   --temp 0.7 --top-p 0.8 --top-k 20 --min-p 0.0 \
-  ${LLAMA_EXTRA_ARGS}
+  ${LLAMA_EXTRA_ARGS} &
+PID=$!
+
+# Drain on SIGTERM (ECS stopping the task during a deploy, `docker compose stop`): llama-server
+# would exit at once and cut every answer in flight. Instead, wait until no slot is busy
+# (at most LLAMA_DRAIN_S, below the 120 s ECS stop timeout), then stop it. During a no-downtime
+# deploy the new task is already serving, so new requests go there.
+DRAINING=0
+drain() {
+  DRAINING=1
+  echo '{"component":"inference","event":"draining"}'
+  i=0
+  while [ "$i" -lt "${LLAMA_DRAIN_S:-100}" ]; do
+    curl -fsS "http://localhost:${LLAMA_PORT}/slots" 2>/dev/null | grep -Eq '"is_processing": ?true' || break
+    sleep 1
+    i=$((i + 1))
+  done
+  echo "{\"component\":\"inference\",\"event\":\"drained\",\"waited_s\":${i}}"
+  kill -TERM "$PID" 2>/dev/null
+}
+trap drain TERM INT
+
+wait "$PID"; status=$?
+if [ "$DRAINING" = 1 ]; then wait "$PID"; status=$?; fi
+exit "$status"

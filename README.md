@@ -78,7 +78,11 @@
 - [x] Admission control: 4 slots, bounded queue, priorities, long-prompt lane, 429 + Retry-After
 - [x] Per-user limits: requests/min, input tokens/min, output tokens/min, one answer at a time
 - [x] Limits set from `.env` (`LIMIT_RPM`, `LIMIT_ITPM`, `LIMIT_OTPM`, `LIMIT_V1_*`, `MAX_CONCURRENT_PER_USER`, `DEFAULT_MAX_TOKENS`, `MAX_TOKENS_CAP`, queue settings); empty = default, nonsense values stop the gateway at startup
-- [x] Usage meter in the UI: what is left of each per-minute limit (sidebar), and how full the chat's context window is (under the message box)
+- [x] Usage meter in the UI: what is left of each per-minute limit and of the 5-hour window (sidebar), and how full the chat's context window is (under the message box)
+- [x] 5-hour usage window per chat-UI user (messages and output tokens, like Claude's usage limits) plus a daily usage ledger; `/v1/chat` is never limited by it
+- [x] Runtime switches without a deploy: read-only maintenance, pause background jobs, keyless `/v1/chat` on/off, brownout, a UI banner (`make switch`)
+- [x] Robustness: gateway and llama-server drain on shutdown (deploys don't cut answers), outbox + sweeper for events that must not be lost, search outages retried instead of dead-lettered, long chats read only the window that fits
+- [x] CI (GitHub Actions): tests on Linux and Windows, `cdk synth`, compose/script/line-ending checks on every push
 - [x] Projects: folders of chats with shared instructions (counted exactly, capped at 500 tokens, set from `.env`); move chats in and out; deleting a project deletes its chats in the background
 - [x] Project files: upload text files; each message gets the best matching passages (BM25 keyword search, at most 800 tokens) and the answer lists its sources
 - [x] Context management: exact token counts, trimming, UI notice, 413, retry-once on overflow
@@ -88,8 +92,9 @@
 - [x] Safety: no secret in the prompt by default; normalized filter with streaming hold-back
 - [x] Observability: Prometheus + Grafana dashboard (TTFT, tok/s, slots, queue, 429s); CloudWatch EMF for AWS
 - [x] Windows support: `make.ps1`, a PowerShell port of every Makefile target
-- [x] Tests: 115 pytest tests, Artillery load tests, 8 Break scenarios with before/after evidence
-- [ ] AWS deployment (CDK): designed, waiting for sign-off
+- [x] Tests: 162 pytest tests (incl. 19 CDK template tests and 9 AWS settings-parity tests), Artillery load tests, 8 Break scenarios with before/after evidence, a smoke test for local and AWS
+- [x] AWS stack (CDK) written and pre-flight tested: `cdk synth` clean, template tests green
+- [ ] AWS deployment: not deployed yet
 
 ---
 
@@ -138,6 +143,28 @@
 
 **Step 11: project files.** A project can now hold text files (notes, docs, CSV, code). A 2B model with a 3,456-token budget cannot read whole files, so the gateway splits each file into passages of about 300 tokens and, for every message, puts the best few in front of the question (at most 800 tokens, 3 passages). The answer shows which passages it used ("Sources: team-handbook.md · part 1"). We first planned to search with OpenSearch, but it only runs in the optional `search` profile, and its index is updated asynchronously. So we store the passages in DynamoDB and rank them in the gateway with BM25, the same keyword ranking OpenSearch uses. At project size (at most 2 MB of text) that takes milliseconds, the index is cached per project, and a file is searchable as soon as it is saved. The trade-off: keyword search finds words, not meanings. Uploaded text is treated as data: the passages go into the user's turn under a header that says to ignore instructions inside them, never into the system prompt, and they are not saved into the chat history.
 
+**Step 12: AWS pre-flight.** Before writing a single deploy command, we went through every component and asked how it fits on AWS and what it talks to. That turned up 9 things that would have broken or cost us a day on AWS, and each one is now a test that runs on every `make test`:
+- the UI also calls `/ready` and `/auth/*`, so CloudFront must send those to the gateway, not to S3 (a test reads `app.js` and fails if it starts calling a path CloudFront does not route);
+- uvicorn's keep-alive (75 s) was shorter than the ALB's idle timeout (300 s), which causes random 502s; it now comes from the stack (idle + 10 s);
+- the ALB checks `/health`, never `/ready` (503 while the model loads would make the ALB replace a healthy gateway in a loop);
+- `/internal/*` was reachable through the public ALB, guarded only by a token; an ALB rule now returns 404;
+- the gateway's slot count and per-slot window are computed from the same `-c` keys that configure llama (Break A's `-c inference_slots=1` changes both);
+- every image builds for ARM64 (the course stack hard-codes x86); the DynamoDB table must equal `store.create_table` (GSI1 and GSI2); SQS visibility must outlast a 60 s title job;
+- inside ECS, a missing `INTERNAL_TOKEN` used to fall back silently to the dev default; the gateway now refuses to start.
+
+The stack (`cdk/stack.py`) has CloudFront + S3 for the UI, Cognito (web and load-test clients), a public ALB, the gateway, worker and llama-server on Fargate ARM64 (llama reached by internal DNS, no second ALB), DynamoDB, two SQS queues with DLQs, OpenSearch, Secrets Manager, a dashboard and alarms. One file (`cdk/task_env.py`) builds every container's settings; a test starts the real gateway with exactly those settings inside a simulated ECS task. `make smoke-local` runs the same 13 end-to-end checks as `make aws-smoke` will after the deploy, and passes against docker compose in both `key,oauth` and the graded `oauth,open` mode.
+
+**Step 13: design review for robustness.** With every finding in front of us, we asked what still breaks in ways a user would notice, and changed the design where it did:
+- **Deploys no longer cut answers.** On SIGTERM the gateway stops taking new work (503 + Retry-After 2, so the UI and the worker retry on the new task) while open streams finish; the ALB keeps draining connections for 180 s. llama-server is replaced without downtime (the new task loads the model first), and its entrypoint waits for busy slots before stopping. We stopped llama locally 0.6 s into an answer: the answer still completed.
+- **Events that must not be lost have an outbox.** Publishing to SQS is best effort, so a lost `chat.created` meant a chat titled "New chat" forever, and a lost `project.deleted` left a deleted project's chats in the sidebar. The gateway now writes an outbox item first; the worker deletes it once the event is handled and re-publishes any that are older than 5 minutes.
+- **A search outage is retried, not dead-lettered.** Before, three failed attempts while OpenSearch was down sent good jobs to the DLQ. Now the worker re-queues them as new messages with a growing delay (30 s to 15 min, about 1.5 h in all); `make aws-redrive` moves anything left in a DLQ back once fixed.
+- **Long chats stay cheap.** The send path read the whole chat each time, but only ~3,456 tokens can reach the model; it now reads newest-first until the window is full. The UI loads 60 messages and has a "Show earlier messages" button.
+
+Then three new components:
+- **Runtime switches**: one DynamoDB item the gateway reads every 10 s (read-only maintenance, pause background jobs, keyless `/v1/chat` on/off, brownout, a UI banner). There is no HTTP endpoint to flip them, so no new attack surface: whoever can write the table is the admin.
+- **5-hour usage window + ledger**: like Claude's usage limits, each chat-UI user gets 200 messages and 60k output tokens per 5-hour window (from `.env`), shown in the usage meter with its reset time; a daily ledger row per user records messages and tokens. The graded `/v1/chat` path never sees it.
+- **CI**: GitHub Actions runs the tests on Linux and Windows, `cdk synth`, and checks for compose, shell scripts, line endings and `make.ps1` on every push, so a change from one machine can't silently break the other.
+
 ---
 
 ## 5. Test results
@@ -148,7 +175,7 @@ We tested on two machines, both **CPU only, 4 threads**:
 
 Both machines are faster than Fargate: the course notebook measured 19–33 aggregate tok/s there.
 
-**Unit and integration tests:** `make test` passes **115/115** in about 55 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
+**Unit and integration tests:** `make test` passes **162/162** in about 85 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
 
 **Capacity:**
 
@@ -248,7 +275,7 @@ open http://localhost:8080   # sign in with any name
 **Test it:**
 
 ```bash
-make venv && make test                      # 115 tests, no Docker needed
+make venv && make test                      # 162 tests, no Docker needed
 make capacity                               # tok/s, max rate, Artillery settings for the TAs
 make loadtest                               # course containment + collapse, TTFT ramp
 make break-A                                # also break-B, -C, -D, -H, -I, -J, -K
@@ -281,21 +308,23 @@ Before grading, run `make capacity GATEWAY=http://<ALB DNS>` on the deployed sta
 
 ---
 
-## 7. Next: AWS (planned)
+## 7. Next: deploy to AWS
 
-- **Compute:** ECS Fargate ARM64 (Graviton) for inference, gateway and worker.
-- **Model:** S3, pulled at start by the W12 init container.
-- **Data:** DynamoDB and SQS. OpenSearch is optional.
-- **Front end and auth:** Cognito; S3 + CloudFront for the UI.
-- **Secrets:** Secrets Manager.
-- **Cost:** about **$0.30–0.34/h (~$7–8/day)**, mostly the 4 vCPU inference task, NAT and ALB.
-- **Teardown:** `make aws-destroy`.
-- **Carried over from the review, to do in Phase 3:**
-  - keep the course's `cdk deploy -c inference_slots / alb_idle_timeout_s` keys and `LlmServingStack` output names, so `break_scenarios.py deploy` still works
-  - `V1_AUTH=oauth,open` on the graded stack; Cognito M2M app client + resource server for `oauth`; limit self sign-up
-  - `V1_QUEUE_TIMEOUT_S=60`, and a container health check on llama-server
-  - re-run Break C against the real 15 s ALB, plus a real client-abort test (client → ALB → slot freed)
-  - record `/proc/cpuinfo` on each deploy and re-run `make capacity` there
-  - **then retune the limits** (`LIMIT_*`, `MAX_QUEUE`, queue timeouts in `.env` / the task env) from the measured capacity: the current defaults were picked on machine A, and at Fargate speed one user's 8k output tokens/min is more than the whole cluster produces (~2k/min)
+The stack is written and pre-flight tested; it has not been deployed. Steps, in order:
+
+| Step | Command | Who |
+|---|---|---|
+| 1. Everything checkable without AWS | `make preflight` (all tests + `cdk synth` + local smoke test) | anyone |
+| 2. Model bucket | set `MODEL_BUCKET=` in `.env`, then `make seed` (uploads the 1.3 GB GGUF once) | the account owner |
+| 3. Account checks (read-only) | `make aws-preflight`: credentials, `cdk bootstrap`, model in S3, OpenSearch service-linked role, Fargate vCPU quota, Docker arm64, budget alarm; prints the fix for each miss | the account owner |
+| 4. Deploy | `make aws-deploy` (builds the ARM64 images; ~20–25 min the first time, OpenSearch is the slowest part) | the account owner |
+| 5. Smoke test | `make aws-smoke` (creates and deletes a throwaway Cognito user) | anyone with access |
+| 6. Measure | `/proc/cpuinfo`, `make capacity GATEWAY=http://<PublicAlbDns>` (the TA numbers), Break C with `-c alb_idle_timeout_s=15`, then the same with `-c inference_arch=amd64` | team |
+| 7. Retune limits | `make aws-deploy STACK_ARGS='-c gateway_env={"LIMIT_OTPM":"2000","QUOTA_OUTPUT_TOKENS":"20000"}'` etc., from the measured capacity: at Fargate speed one user's 8k output tokens/min is more than the whole cluster produces (~2k/min) | team |
+
+- **Cost:** about **$0.30–0.34/h (~$7–8/day)**; `make aws-sleep` scales llama-server to 0 overnight, `make aws-wake` brings it back (cold start ~2 min).
+- **Teardown:** `make aws-destroy` (the model bucket is outside the stack and stays).
+- **During operation:** `make aws-switch NAME=read_only VALUE=true` (or `banner`, `pause_background`, `v1_open`, `brownout`) takes effect within 10 s; `make aws-redrive` moves dead-lettered jobs back once their cause is fixed.
+- **Choices made for the first deploy:** OpenSearch on (`-c search=false` turns it off), self sign-up with an email code (`-c self_signup=false` = only users we create), deploys without downtime (two gateways, and two llama tasks, for a few minutes: the Fargate vCPU quota must be at least 9.25), ARM64 first.
 
 Details and the hosting comparison are in [docs/DESIGN.md](docs/DESIGN.md#aws-phase-3-after-local-sign-off).

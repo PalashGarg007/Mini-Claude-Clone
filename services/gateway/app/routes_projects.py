@@ -132,6 +132,6 @@ async def delete_project(project_id: str, request: Request, user=Depends(current
             st.active[chat_id].put_nowait(("stop", None))
     if not await st.store.delete_project(sub, project_id):
         raise HTTPException(status_code=404, detail="project not found")
-    await st.events.publish("project.deleted", sub=sub, project_id=project_id)
+    await st.publish_tracked("project.deleted", sub=sub, project_id=project_id)
     log(event="project_deleted", sub=sub, project_id=project_id)
     return Response(status_code=204)

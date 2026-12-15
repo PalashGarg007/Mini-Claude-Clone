@@ -1,0 +1,249 @@
+"""CDK template tests: the pre-flight checks that `cdk synth` alone would not catch.
+
+Each test is one way the deployed stack could disagree with the code or break on AWS:
+table schema vs store.create_table, queue settings vs local_setup, ALB vs uvicorn timeouts,
+health checks, ARM64 everywhere, the CloudFront paths the UI calls, slots vs llama, secrets,
+Cognito clients, and the course's -c keys and output names.
+"""
+import json
+
+import aws_cdk as cdk
+import pytest
+from aws_cdk.assertions import Match, Template
+
+import task_env
+from claude_common.local_setup import EVENTS_MAX_RECEIVE, TITLES_MAX_RECEIVE
+from claude_common.store import create_table
+from stack import ClaudeCloneStack
+
+CACHING_DISABLED = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"
+ALL_VIEWER_EXCEPT_HOST = "b689b0a8-53d0-40ab-baf2-68738e2966ac"
+
+
+def synth(**ctx) -> Template:
+    context = {"model_bucket": "example-models"}
+    context.update({k: str(v) for k, v in ctx.items()})
+    app = cdk.App(context=context)
+    stack = ClaudeCloneStack(app, "Test", env=cdk.Environment(account="111111111111", region="us-east-1"))
+    return Template.from_stack(stack)
+
+
+@pytest.fixture(scope="module")
+def t() -> Template:
+    return synth()
+
+
+def containers(t: Template) -> dict:
+    out = {}
+    for td in t.find_resources("AWS::ECS::TaskDefinition").values():
+        for c in td["Properties"]["ContainerDefinitions"]:
+            out[c["Name"]] = c
+    return out
+
+
+def env_of(container: dict) -> dict:
+    return {e["Name"]: e["Value"] for e in container.get("Environment", [])}
+
+
+def task_platforms(t: Template) -> dict:
+    return {c["Name"]: td["Properties"]["RuntimePlatform"]["CpuArchitecture"]
+            for td in t.find_resources("AWS::ECS::TaskDefinition").values()
+            for c in td["Properties"]["ContainerDefinitions"]}
+
+
+# ---------------------------------------------------------------------- data
+def test_table_matches_the_code_that_uses_it(t):
+    class Capture:
+        def create_table(self, **kw):
+            self.kw = kw
+    cap = Capture()
+    create_table(cap, "x")
+    want = cap.kw
+    table = next(iter(t.find_resources("AWS::DynamoDB::Table").values()))["Properties"]
+    assert sorted(table["AttributeDefinitions"], key=lambda a: a["AttributeName"]) == \
+        sorted(want["AttributeDefinitions"], key=lambda a: a["AttributeName"])
+    assert table["KeySchema"] == want["KeySchema"]
+    got = {g["IndexName"]: (g["KeySchema"], g["Projection"]["ProjectionType"]) for g in table["GlobalSecondaryIndexes"]}
+    assert got == {g["IndexName"]: (g["KeySchema"], "ALL") for g in want["GlobalSecondaryIndexes"]}
+    assert set(got) == {"GSI1", "GSI2"}
+    assert table["BillingMode"] == "PAY_PER_REQUEST"
+    assert table["TimeToLiveSpecification"] == {"AttributeName": "ttl", "Enabled": True}
+
+
+def test_queues_match_local_setup_and_outlast_a_title_job(t):
+    queues = [q["Properties"] for q in t.find_resources("AWS::SQS::Queue").values() if "RedrivePolicy" in q["Properties"]]
+    assert sorted(q["RedrivePolicy"]["maxReceiveCount"] for q in queues) == sorted([EVENTS_MAX_RECEIVE, TITLES_MAX_RECEIVE])
+    # the worker's /internal/complete call may take 60 s: a shorter visibility re-delivers mid-job
+    assert all(q["VisibilityTimeout"] >= 120 for q in queues)
+
+
+# ---------------------------------------------------------------------- ALB + timeouts
+def _alb_idle(t: Template) -> int:
+    lb = next(iter(t.find_resources("AWS::ElasticLoadBalancingV2::LoadBalancer").values()))["Properties"]
+    return int(next(a["Value"] for a in lb["LoadBalancerAttributes"] if a["Key"] == "idle_timeout.timeout_seconds"))
+
+
+def test_alb_idle_timeout_and_uvicorn_keep_alive(t):
+    assert _alb_idle(t) == 300
+    assert int(env_of(containers(t)["gateway"])["UVICORN_KEEP_ALIVE_S"]) > 300     # else random 502s
+    t15 = synth(alb_idle_timeout_s=15)                                              # course Break C
+    assert _alb_idle(t15) == 15 and env_of(containers(t15)["gateway"])["UVICORN_KEEP_ALIVE_S"] == "25"
+
+
+def test_alb_checks_health_not_ready_and_hides_internal(t):
+    t.has_resource_properties("AWS::ElasticLoadBalancingV2::TargetGroup", {"HealthCheckPath": "/health"})
+    t.has_resource_properties("AWS::ElasticLoadBalancingV2::ListenerRule", {
+        "Conditions": Match.array_with([Match.object_like({"Field": "path-pattern",
+                                                           "PathPatternConfig": {"Values": ["/internal/*", "/metrics"]}})]),
+        "Actions": [Match.object_like({"Type": "fixed-response",
+                                       "FixedResponseConfig": Match.object_like({"StatusCode": "404"})})]})
+
+
+# ---------------------------------------------------------------------- compute
+def test_everything_runs_on_arm64_and_inference_can_switch(t):
+    assert set(task_platforms(t).values()) == {"ARM64"}
+    amd = task_platforms(synth(inference_arch="amd64"))
+    assert amd["llama"] == "X86_64" and amd["gateway"] == "ARM64" and amd["worker"] == "ARM64"
+
+
+def test_slots_and_window_come_from_the_same_keys_as_llama(t):
+    c = containers(t)
+    gw, llama = env_of(c["gateway"]), env_of(c["llama"])
+    assert gw["INFERENCE_SLOTS"] == llama["LLAMA_PARALLEL"] == "4"
+    assert int(gw["CTX_PER_SLOT"]) == int(llama["LLAMA_CTX"]) // 4 == 4096
+    c1 = containers(synth(inference_slots=1))                      # course Break A
+    assert env_of(c1["gateway"])["INFERENCE_SLOTS"] == env_of(c1["llama"])["LLAMA_PARALLEL"] == "1"
+    assert env_of(c1["gateway"])["CTX_PER_SLOT"] == "16384"
+
+
+def test_llama_waits_for_the_model_and_has_a_health_check(t):
+    llama = containers(t)["llama"]
+    assert llama["DependsOn"] == [{"ContainerName": "model_fetcher", "Condition": "SUCCESS"}]
+    assert "/health" in " ".join(llama["HealthCheck"]["Command"])
+    assert containers(t)["model_fetcher"]["Essential"] is False
+
+
+def test_failing_tasks_roll_back_quickly(t):
+    services = t.find_resources("AWS::ECS::Service").values()
+    assert len(services) == 3
+    for svc in services:
+        assert svc["Properties"]["DeploymentConfiguration"]["DeploymentCircuitBreaker"] == {"Enable": True, "Rollback": True}
+
+
+def test_one_gateway_task_and_no_downtime_deploys(t):
+    t.has_resource_properties("AWS::ECS::Service", {
+        "DesiredCount": 1, "ServiceRegistries": Match.any_value(),
+        "DeploymentConfiguration": Match.object_like({"MinimumHealthyPercent": 100, "MaximumPercent": 200}),
+        "LoadBalancers": Match.any_value()})
+
+
+def test_no_local_only_setting_reaches_aws(t):
+    for name, c in containers(t).items():
+        env = env_of(c)
+        assert env.get("AUTH_MODE", "cognito") == "cognito", name
+        for key in ("DYNAMODB_ENDPOINT", "SQS_ENDPOINT", "API_KEYS", "OAUTH_CLIENTS"):
+            assert key not in env, (name, key)
+        assert not [k for k in env if k.startswith("SIM_")], name
+        assert not {"INTERNAL_TOKEN", "ORIGIN_VERIFY_SECRET"} & set(env), name     # secrets only via Secrets
+    assert {s["Name"] for s in containers(t)["gateway"]["Secrets"]} == set(task_env.GATEWAY_SECRETS)
+    assert {s["Name"] for s in containers(t)["worker"]["Secrets"]} == set(task_env.WORKER_SECRETS)
+
+
+def test_gateway_env_override_for_retuning_limits():
+    gw = env_of(containers(synth(gateway_env=json.dumps({"LIMIT_RPM": "10", "LIMIT_OTPM": "2000"})))["gateway"])
+    assert gw["LIMIT_RPM"] == "10" and gw["LIMIT_OTPM"] == "2000"
+    with pytest.raises(ValueError, match="local-only"):
+        synth(gateway_env=json.dumps({"API_KEYS": "k:p"}))
+
+
+def test_model_bucket_falls_back_to_the_environment(monkeypatch):
+    """scripts/break_scenarios.py deploy passes only the scenario's -c keys (e.g. inference_slots=1)."""
+    monkeypatch.setenv("MODEL_BUCKET", "env-models")
+    app = cdk.App(context={"inference_slots": "1"})
+    t = Template.from_stack(ClaudeCloneStack(app, "Env", env=cdk.Environment(account="111111111111", region="us-east-1")))
+    assert env_of(containers(t)["model_fetcher"])["MODEL_BUCKET"] == "env-models"
+
+
+def test_model_bucket_is_required_and_read_only_on_the_key(monkeypatch):
+    monkeypatch.delenv("MODEL_BUCKET", raising=False)
+    with pytest.raises(ValueError, match="model_bucket"):
+        Template.from_stack(ClaudeCloneStack(cdk.App(), "NoBucket",
+                                             env=cdk.Environment(account="111111111111", region="us-east-1")))
+    model_statements = [st for pol in synth().find_resources("AWS::IAM::Policy").values()
+                        for st in pol["Properties"]["PolicyDocument"]["Statement"] if "example-models" in json.dumps(st)]
+    assert model_statements and "example-models/models/Qwen3.5-2B-Q4_K_M.gguf" in json.dumps(model_statements)
+    actions = {a for st in model_statements for a in (st["Action"] if isinstance(st["Action"], list) else [st["Action"]])}
+    assert actions and all(a.startswith(("s3:GetObject", "s3:GetBucket", "s3:List")) for a in actions), actions
+
+
+# ---------------------------------------------------------------------- front door
+def test_cloudfront_sends_every_gateway_path_the_ui_uses_to_the_alb(t):
+    dist = next(iter(t.find_resources("AWS::CloudFront::Distribution").values()))["Properties"]["DistributionConfig"]
+    behaviors = {b["PathPattern"]: b for b in dist["CacheBehaviors"]}
+    assert set(behaviors) == {"/api/*", "/auth/*", "/ready"}
+    for b in behaviors.values():
+        assert b["CachePolicyId"] == CACHING_DISABLED                 # user A's sidebar is never cached for B
+        assert b["OriginRequestPolicyId"] == ALL_VIEWER_EXCEPT_HOST    # forwards Authorization
+        assert b["Compress"] is False                                   # compression would batch the stream
+        assert b["ViewerProtocolPolicy"] == "redirect-to-https"
+    alb_origin = next(o for o in dist["Origins"] if "CustomOriginConfig" in o)
+    assert alb_origin["CustomOriginConfig"]["OriginReadTimeout"] == 60
+    assert [h["HeaderName"] for h in alb_origin["OriginCustomHeaders"]] == ["X-Origin-Verify"]
+    assert dist["DefaultRootObject"] == "index.html"
+
+
+def test_ui_paths_in_app_js_are_all_covered():
+    """If app.js starts calling a new top-level gateway path, CloudFront must learn it too."""
+    import re
+    from stack import SERVICES
+    js = (SERVICES / "web" / "app.js").read_text()
+    paths = set(re.findall(r'(?:fetch|api|json)\(\s*"(/[a-z0-9_-]+)', js))
+    assert paths and paths <= {"/api", "/auth", "/ready"}, paths
+
+
+def test_cognito_clients(t):
+    t.has_resource_properties("AWS::Cognito::UserPoolClient", {
+        "GenerateSecret": False, "ExplicitAuthFlows": Match.array_with(["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"])})
+    t.has_resource_properties("AWS::Cognito::UserPoolClient", {
+        "GenerateSecret": True, "AllowedOAuthFlows": ["client_credentials"],
+        "AllowedOAuthScopes": [{"Fn::Join": ["", [Match.any_value(), "/chat"]]}]})
+    t.has_resource_properties("AWS::Cognito::UserPoolResourceServer", {"Identifier": "mini-claude"})
+    t.has_resource_properties("AWS::Cognito::UserPool", {"AdminCreateUserConfig": {"AllowAdminCreateUserOnly": False}})
+    closed = synth(self_signup="false")
+    closed.has_resource_properties("AWS::Cognito::UserPool", {"AdminCreateUserConfig": {"AllowAdminCreateUserOnly": True}})
+    gw = env_of(containers(t)["gateway"])
+    assert gw["V1_AUTH"] == "oauth,open" and gw["OAUTH_CLIENT_IDS"] and gw["TRUST_X_FORWARDED_FOR"] == "true"
+
+
+def test_search_is_optional(t):
+    t.resource_count_is("AWS::OpenSearchService::Domain", 1)
+    assert env_of(containers(t)["gateway"])["SEARCH_URL"] != ""
+    off = synth(search="false")
+    off.resource_count_is("AWS::OpenSearchService::Domain", 0)
+    assert env_of(containers(off)["gateway"])["SEARCH_URL"] == "" == env_of(containers(off)["worker"])["SEARCH_URL"]
+
+
+def test_course_outputs_and_logs(t):
+    outputs = t.find_outputs("*")
+    for name in ("PublicAlbDns", "ClusterName", "GatewayServiceName", "InferenceServiceName", "DashboardUrl",
+                 "WebUrl", "UserPoolId", "WebClientId", "LoadTestClientId", "OAuthTokenUrl",
+                 "EventsDlqArn", "TitlesDlqArn", "TableName"):
+        assert name in outputs, name
+    for lg in t.find_resources("AWS::Logs::LogGroup").values():
+        assert lg["Properties"]["RetentionInDays"] == 7
+    t.has_resource_properties("AWS::EC2::VPCEndpoint", {"VpcEndpointType": "Gateway"})
+    t.resource_count_is("AWS::EC2::NatGateway", 1)
+
+
+def test_deploys_drain_instead_of_cutting_answers(t):
+    """A1/A2: the ALB keeps open streams through a deploy, llama-server is replaced without
+    downtime (new task first) and gets time to drain its busy slots."""
+    t.has_resource_properties("AWS::ElasticLoadBalancingV2::TargetGroup", {
+        "TargetGroupAttributes": Match.array_with([{"Key": "deregistration_delay.timeout_seconds", "Value": "180"}])})
+    # llama-server: the only service reached through Cloud Map but not through the ALB
+    llama = [s["Properties"] for s in t.find_resources("AWS::ECS::Service").values()
+             if "LoadBalancers" not in s["Properties"] and s["Properties"].get("ServiceRegistries")]
+    assert len(llama) == 1
+    assert llama[0]["DeploymentConfiguration"]["MinimumHealthyPercent"] == 100
+    assert llama[0]["DeploymentConfiguration"]["MaximumPercent"] == 200
+    assert containers(t)["llama"]["StopTimeout"] == 120 and containers(t)["gateway"]["StopTimeout"] == 120

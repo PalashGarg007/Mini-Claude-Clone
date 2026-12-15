@@ -1,0 +1,8 @@
+{
+  "app": "../.venv/bin/python app.py",
+  "watch": {"include": ["**"], "exclude": ["cdk.out", "tests", "**/__pycache__"]},
+  "context": {
+    "@aws-cdk/aws-ecs:enableImdsBlockingDeprecatedFeature": false,
+    "@aws-cdk/core:target-partitions": ["aws"]
+  }
+}
