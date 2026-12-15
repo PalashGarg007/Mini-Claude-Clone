@@ -9,7 +9,7 @@
 const $ = (sel) => document.querySelector(sel);
 const state = {
   config: null, token: null, username: null, refreshToken: null,
-  chats: [], current: null, messages: [], streaming: null, searchTimer: null,
+  chats: [], current: null, messages: [], streaming: null, searchTimer: null, usage: null,
 };
 
 // ------------------------------------------------------------------ API
@@ -117,8 +117,8 @@ async function signup() {
 
 function logout() {
   localStorage.removeItem("mcc.session");
-  Object.assign(state, { token: null, username: null, refreshToken: null, chats: [], current: null, messages: [] });
-  renderChatList(); renderMessages();
+  Object.assign(state, { token: null, username: null, refreshToken: null, chats: [], current: null, messages: [], usage: null });
+  renderChatList(); renderMessages(); renderUsage(null);
   showLogin();
 }
 
@@ -127,6 +127,7 @@ async function loadChats() {
   const data = await json("/api/chats?limit=100");
   state.chats = data.chats;
   renderChatList();
+  refreshUsage();
 }
 
 function renderChatList(results) {
@@ -190,7 +191,7 @@ async function openChat(chatId) {
   state.current = data.chat;
   state.messages = data.messages;
   $("#search").value = "";
-  renderChatList(); renderMessages();
+  renderChatList(); renderMessages(); refreshUsage();
   $("#app").classList.remove("sidebar-open");
   $("#input").focus();
 }
@@ -213,7 +214,7 @@ async function deleteChat(chat) {
 function newChat() {
   if (state.streaming) stopGeneration();
   state.current = null; state.messages = [];
-  renderChatList(); renderMessages();
+  renderChatList(); renderMessages(); refreshUsage();
   $("#input").focus();
 }
 
@@ -366,6 +367,7 @@ async function send({ regenerate = false, text = null, attempt = 0, clientMsgId 
           if (ev.dropped > 0) notice(ev.dropped + " earlier message" + (ev.dropped > 1 ? "s are" : " is") + " not in the model's context window.");
           const um = state.messages.find((m) => m.message_id === "pending-" + id);
           if (um && ev.user_message_id) um.message_id = ev.user_message_id;
+          refreshUsage();                                  // limits were just charged for this answer
         } else if (ev.type === "delta") {
           assistant.content += ev.text;
           if (!pending) { pending = true; requestAnimationFrame(paint); }
@@ -453,6 +455,65 @@ function pollTitle(chatId) {
   }, ms));
 }
 
+// ------------------------------------------------------------------ usage meter
+// GET /api/usage: what is left of the per-minute limits (token buckets, read without
+// spending) and how full this chat's context window is. Output tokens are reserved at
+// the answer's maximum while it streams; the unused part comes back when it ends.
+const fmtTokens = (n) => (n >= 10000 ? Math.round(n / 1000) + "k" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n));
+
+async function refreshUsage() {
+  if (!state.token) return;
+  const chatId = state.current && state.current.chat_id;
+  try {
+    state.usage = await json("/api/usage" + (chatId ? "?chat_id=" + encodeURIComponent(chatId) : ""));
+  } catch (_) { return; }                             // the meter is best effort
+  renderUsage(state.usage);
+}
+
+function meterRow(label, value, frac, title) {
+  const row = document.createElement("div");
+  row.className = "usage-row" + (frac <= 0 ? " empty-bucket" : frac < 0.2 ? " low" : "");
+  row.title = title;
+  const head = document.createElement("div");
+  head.className = "usage-label";
+  const name = document.createElement("span"); name.textContent = label;
+  const val = document.createElement("span"); val.className = "muted"; val.textContent = value;
+  head.append(name, val);
+  const bar = document.createElement("div"); bar.className = "meter";
+  const fill = document.createElement("span"); fill.style.width = Math.max(0, Math.min(1, frac)) * 100 + "%";
+  bar.appendChild(fill);
+  row.append(head, bar);
+  return row;
+}
+
+function renderUsage(u) {
+  const box = $("#usage"), ctx = $("#context-meter");
+  box.hidden = !u || !u.limits_enabled;
+  ctx.hidden = !u || !u.context;
+  if (!u) return;
+  const list = $("#usage-limits");
+  list.textContent = "";
+  let refill = 0;
+  for (const l of u.limits) {
+    const frac = l.limit ? l.remaining / l.limit : 1;
+    refill = Math.max(refill, l.full_in_s);
+    const title = l.full_in_s > 0 ? l.label + ": full again in " + Math.ceil(l.full_in_s) + " s" : l.label + ": full";
+    list.appendChild(meterRow(l.label, fmtTokens(l.remaining) + " / " + fmtTokens(l.limit) + " left", frac, title));
+  }
+  $("#usage-reset").textContent = refill > 0 ? "Fully refilled in " + Math.ceil(refill) + " s" : "All limits available";
+  if (u.context) {
+    const c = u.context, frac = c.used / c.budget;
+    ctx.className = "context-meter" + (c.dropped > 0 || frac >= 0.95 ? " full" : frac >= 0.75 ? " warn" : "");
+    ctx.querySelector(".meter > span").style.width = Math.min(1, frac) * 100 + "%";
+    const m = ctx.querySelector(".meter");
+    m.setAttribute("aria-valuemax", String(c.budget)); m.setAttribute("aria-valuenow", String(c.used));
+    ctx.querySelector(".ctx-label").textContent = "Context " + fmtTokens(c.used) + " / " + fmtTokens(c.budget)
+      + (c.dropped > 0 ? " · " + c.dropped + " older message" + (c.dropped > 1 ? "s" : "") + " trimmed" : "");
+    ctx.title = "This chat uses " + c.total + " tokens. Each message can carry " + c.budget + " tokens of history ("
+      + c.ctx_per_slot + "-token window minus " + c.max_tokens + " reserved for the answer). Older messages are trimmed beyond that.";
+  }
+}
+
 // ------------------------------------------------------------------ misc
 function autosize() {
   const t = $("#input");
@@ -502,6 +563,7 @@ async function init() {
   });
   document.querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => send({ text: c.textContent })));
   pollStatus(); setInterval(pollStatus, 10000);
+  setInterval(() => { if (!document.hidden && !state.streaming) refreshUsage(); }, 15000);
 
   const saved = JSON.parse(localStorage.getItem("mcc.session") || "null");
   if (saved && saved.token) {

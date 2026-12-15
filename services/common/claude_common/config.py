@@ -8,7 +8,10 @@ from dataclasses import dataclass, field
 
 
 def _env(name: str, default: str) -> str:
-    return os.environ.get(name, default)
+    # an empty value counts as unset, so docker-compose can pass "${LIMIT_RPM:-}" and the
+    # defaults below stay the single source of truth
+    value = os.environ.get(name)
+    return default if value is None or value.strip() == "" else value.strip()
 
 
 def _int(name: str, default: int) -> int:

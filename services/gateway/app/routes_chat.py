@@ -27,9 +27,10 @@ from pydantic import BaseModel, Field
 
 from claude_common import metrics as M
 from claude_common.admission import USER, Rejected
-from claude_common.context import PromptTooLarge, clamp_max_tokens, plan_context
+from claude_common.context import PromptTooLarge, clamp_max_tokens, context_usage, plan_context
 from claude_common.ids import ulid
 from claude_common.llm_client import LlmError
+from claude_common.ratelimit import per_minute
 
 from .core import HEARTBEAT, GenRequest, Stats, Stopped, generate, with_heartbeat
 from .guards import record, refund_output, rejected, take_limits, too_many
@@ -76,6 +77,34 @@ async def _own_chat(st, user, chat_id: str) -> dict:
     if not chat:
         raise HTTPException(status_code=404, detail="chat not found")
     return chat
+
+
+# ---------------------------------------------------------------------- usage meter
+LIMIT_LABELS = (("rpm", "Messages", "messages"), ("itpm", "Input tokens", "tokens"), ("otpm", "Output tokens", "tokens"))
+
+
+@router.get("/usage")
+async def usage(request: Request, chat_id: Optional[str] = None, user=Depends(current_user)):
+    """The UI's usage meter: what is left of each per-minute limit (token buckets, read
+    without spending), and how full a chat's context window is. Output tokens are
+    pre-charged at max_tokens while an answer streams, then the unused part comes back."""
+    st = get_state(request)
+    s = st.s
+    limits = []
+    if s.limits_enabled:
+        for kind, label, unit in LIMIT_LABELS:
+            limit = {"rpm": s.rpm, "itpm": s.itpm, "otpm": s.otpm}[kind]
+            rate, burst = per_minute(limit)
+            left = await st.store.peek_tokens(user["sub"], kind, rate, burst)
+            limits.append({"kind": kind, "label": label, "unit": unit, "limit": int(limit),
+                           "remaining": int(left), "full_in_s": round(max(0.0, burst - left) / rate, 1)})
+    out = {"window_s": 60, "limits_enabled": s.limits_enabled, "limits": limits,
+           "max_tokens_per_answer": s.default_max_tokens, "ctx_per_slot": s.ctx_per_slot, "context": None}
+    if chat_id:
+        await _own_chat(st, user, chat_id)
+        history = await st.store.list_messages(chat_id)
+        out["context"] = context_usage(await st.system_tokens(), history, s.default_max_tokens, s.ctx_per_slot)
+    return out
 
 
 # ---------------------------------------------------------------------- CRUD

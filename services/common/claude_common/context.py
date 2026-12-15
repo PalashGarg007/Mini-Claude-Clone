@@ -66,6 +66,22 @@ def plan_context(system_prompt: str, system_tokens: int, history: List[dict], ne
     return ContextPlan(messages=messages, prompt_tokens=used, dropped=len(history) - len(kept), budget=budget)
 
 
+def context_usage(system_tokens: int, history: List[dict], max_tokens: int, ctx_per_slot: int,
+                  margin: int = DEFAULT_MARGIN) -> dict:
+    """How full a chat's context window is, for the UI meter. Same arithmetic as
+    plan_context, for the next (still empty) user message:
+      used     tokens the next prompt would carry (system + the history that still fits)
+      total    tokens of the whole conversation (more than `budget` = older turns dropped)
+      budget   prompt budget = ctx_per_slot - max_tokens - margin"""
+    budget = ctx_per_slot - max_tokens - margin
+    fixed = system_tokens + TEMPLATE_OVERHEAD + GENERATION_PROMPT + TEMPLATE_OVERHEAD
+    total = fixed + sum(int(m.get("tokens") or 0) + TEMPLATE_OVERHEAD for m in history)
+    plan = plan_context("", system_tokens, history, {"role": "user", "content": ""}, 0, max_tokens,
+                        ctx_per_slot, margin)
+    return {"used": plan.prompt_tokens, "total": total, "budget": budget, "ctx_per_slot": ctx_per_slot,
+            "max_tokens": max_tokens, "dropped": plan.dropped}
+
+
 def clamp_max_tokens(requested, default: int, cap: int) -> int:
     if not requested:
         return default

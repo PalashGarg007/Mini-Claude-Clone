@@ -257,6 +257,15 @@ class Store:
                     raise
         return False, 1.0   # heavy contention on one principal: back off
 
+    def _peek_tokens(self, principal: str, kind: str, rate_per_s: float, burst: float,
+                     now: Optional[float] = None) -> float:
+        """Tokens left in a bucket right now, refill included. Read-only (the usage meter)."""
+        t = time.time() if now is None else now
+        item = self.t.get_item(Key={"PK": "USER#" + principal, "SK": "LIMIT#" + kind}, ConsistentRead=True).get("Item")
+        if not item:
+            return burst
+        return max(0.0, refill(float(item["tokens"]), float(item["last"]), t, rate_per_s, burst))
+
     # ================================================================== leases
     def _acquire_lease(self, principal: str, holder: str, ttl_s: int, max_concurrent: int = 1) -> bool:
         """Per-principal concurrency cap. A lease that expires (task crashed) frees itself,

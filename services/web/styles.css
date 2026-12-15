@@ -58,6 +58,19 @@ button { font: inherit; color: inherit; }
 .model-status.ready .dot { background: var(--ok); }
 .model-status.loading .dot { background: var(--warn); }
 .model-status.down .dot { background: var(--danger); }
+/* ---------- usage meter */
+.usage { display: flex; flex-direction: column; gap: 7px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.usage-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 500; }
+.usage-row { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.usage-label { display: flex; justify-content: space-between; gap: 8px; }
+.meter { height: 5px; border-radius: 999px; background: var(--border); overflow: hidden; }
+.meter > span { display: block; height: 100%; width: 0; border-radius: inherit; background: var(--accent); transition: width 0.4s ease; }
+.low .meter > span { background: var(--warn); }
+.empty-bucket .meter > span { background: var(--danger); }
+.context-meter { display: flex; align-items: center; gap: 8px; margin-right: auto; min-width: 0; }
+.context-meter .meter { width: 90px; flex: none; }
+.context-meter.warn .meter > span { background: var(--warn); }
+.context-meter.full .meter > span { background: var(--danger); }
 .user-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
 .user-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

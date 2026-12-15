@@ -90,11 +90,32 @@ class State:
             await asyncio.sleep(self.s.metrics_poll_s)
 
 
+def check_limits(s: Settings) -> None:
+    """Fail at startup, with the variable's name, if a limit from .env makes no sense."""
+    positive = {"LIMIT_RPM": s.rpm, "LIMIT_ITPM": s.itpm, "LIMIT_OTPM": s.otpm, "LIMIT_V1_RPM": s.v1_rpm,
+                "LIMIT_V1_ITPM": s.v1_itpm, "LIMIT_V1_OTPM": s.v1_otpm, "MAX_CONCURRENT_PER_USER": s.max_concurrent_per_user,
+                "DEFAULT_MAX_TOKENS": s.default_max_tokens, "MAX_TOKENS_CAP": s.max_tokens_cap,
+                "MAX_QUEUE": s.max_queue, "QUEUE_TIMEOUT_S": s.queue_timeout_s, "V1_QUEUE_TIMEOUT_S": s.v1_queue_timeout_s,
+                "LONG_PROMPT_TOKENS": s.long_prompt_tokens, "LONG_PROMPT_LANES": s.long_prompt_lanes}
+    bad = [name for name, value in positive.items() if value <= 0]
+    if bad:
+        raise RuntimeError("these settings must be greater than 0: " + ", ".join(bad))
+    if s.default_max_tokens > s.max_tokens_cap:
+        raise RuntimeError("DEFAULT_MAX_TOKENS ({}) is above MAX_TOKENS_CAP ({})".format(s.default_max_tokens, s.max_tokens_cap))
+    if s.max_tokens_cap >= s.ctx_per_slot:
+        raise RuntimeError("MAX_TOKENS_CAP ({}) leaves no room for the prompt in a {}-token slot".format(
+            s.max_tokens_cap, s.ctx_per_slot))
+    if s.limits_enabled and s.otpm < s.default_max_tokens:
+        raise RuntimeError("LIMIT_OTPM ({}) is below DEFAULT_MAX_TOKENS ({}): no answer could ever start".format(
+            s.otpm, s.default_max_tokens))
+
+
 def build_state(settings: Settings, http: httpx.AsyncClient) -> State:
     if settings.auth_mode == "local" and running_in_ecs():
         raise RuntimeError("AUTH_MODE=local is refused inside ECS: anyone could mint tokens")
     if SimFaults.from_settings(settings).enabled and running_in_ecs():
         raise RuntimeError("SIM_* fault injection is a local tool and is refused inside ECS")
+    check_limits(settings)
     unknown = methods(settings.v1_auth) - {"key", "oauth", "open"}
     if unknown or not methods(settings.v1_auth):
         raise RuntimeError("V1_AUTH must list key, oauth and/or open (got {!r})".format(settings.v1_auth))

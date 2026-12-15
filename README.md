@@ -77,6 +77,8 @@
 - [x] Course contract `/v1/chat` unchanged (works with the course Artillery files and scripts)
 - [x] Admission control: 4 slots, bounded queue, priorities, long-prompt lane, 429 + Retry-After
 - [x] Per-user limits: requests/min, input tokens/min, output tokens/min, one answer at a time
+- [x] Limits set from `.env` (`LIMIT_RPM`, `LIMIT_ITPM`, `LIMIT_OTPM`, `LIMIT_V1_*`, `MAX_CONCURRENT_PER_USER`, `DEFAULT_MAX_TOKENS`, `MAX_TOKENS_CAP`, queue settings); empty = default, nonsense values stop the gateway at startup
+- [x] Usage meter in the UI: what is left of each per-minute limit (sidebar), and how full the chat's context window is (under the message box)
 - [x] Context management: exact token counts, trimming, UI notice, 413, retry-once on overflow
 - [x] Persistence: DynamoDB single table, idempotent sends, monotonic ULID ordering
 - [x] Async worker: auto titles, search indexing, chat deletion; SQS with DLQs
@@ -84,7 +86,7 @@
 - [x] Safety: no secret in the prompt by default; normalized filter with streaming hold-back
 - [x] Observability: Prometheus + Grafana dashboard (TTFT, tok/s, slots, queue, 429s); CloudWatch EMF for AWS
 - [x] Windows support: `make.ps1`, a PowerShell port of every Makefile target
-- [x] Tests: 85 pytest tests, Artillery load tests, 8 Break scenarios with before/after evidence
+- [x] Tests: 93 pytest tests, Artillery load tests, 8 Break scenarios with before/after evidence
 - [ ] AWS deployment (CDK): designed, waiting for sign-off
 
 ---
@@ -128,6 +130,8 @@
 
 **Step 8: Windows support and a second test machine.** We ported the Makefile to PowerShell (`make.ps1`) and ran the whole suite on Windows. That run found a real bug: the simulated stream cut was picked between 1 and `max_tokens`, so answers that ended early were never cut, and the real interrupt rate was about half the configured one (30% asked, 15% measured). The flaky test that exposed it passed only 4 of 12 runs. We now cut an answer that ends before its cut point at its end, and a test checks short answers. We also added `.gitattributes`, so commits from Windows don't rewrite every line ending, and shell scripts stay LF, which the containers need.
 
+**Step 9: usage meter.** We added a usage meter to the UI, like the one in Claude. The sidebar shows how much of each per-minute limit is left (messages, input tokens, output tokens) and when it is full again. Under the message box, a bar shows how much of the 3,456-token history budget the chat uses, and how many older messages are trimmed. It reads `GET /api/usage`, which looks at the token buckets without spending them. While an answer streams, the output meter drops by the reserved 512 tokens, and the unused part comes back when the answer ends.
+
 ---
 
 ## 5. Test results
@@ -138,7 +142,7 @@ We tested on two machines, both **CPU only, 4 threads**:
 
 Both machines are faster than Fargate: the course notebook measured 19–33 aggregate tok/s there.
 
-**Unit and integration tests:** `make test` passes **85/85** in about 55 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
+**Unit and integration tests:** `make test` passes **93/93** in about 55 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
 
 **Capacity:**
 
@@ -238,7 +242,7 @@ open http://localhost:8080   # sign in with any name
 **Test it:**
 
 ```bash
-make venv && make test                      # 85 tests, no Docker needed
+make venv && make test                      # 93 tests, no Docker needed
 make capacity                               # tok/s, max rate, Artillery settings for the TAs
 make loadtest                               # course containment + collapse, TTFT ramp
 make break-A                                # also break-B, -C, -D, -H, -I, -J, -K
@@ -286,5 +290,6 @@ Before grading, run `make capacity GATEWAY=http://<ALB DNS>` on the deployed sta
   - `V1_QUEUE_TIMEOUT_S=60`, and a container health check on llama-server
   - re-run Break C against the real 15 s ALB, plus a real client-abort test (client → ALB → slot freed)
   - record `/proc/cpuinfo` on each deploy and re-run `make capacity` there
+  - **then retune the limits** (`LIMIT_*`, `MAX_QUEUE`, queue timeouts in `.env` / the task env) from the measured capacity: the current defaults were picked on machine A, and at Fargate speed one user's 8k output tokens/min is more than the whole cluster produces (~2k/min)
 
 Details and the hosting comparison are in [docs/DESIGN.md](docs/DESIGN.md#aws-phase-3-after-local-sign-off).

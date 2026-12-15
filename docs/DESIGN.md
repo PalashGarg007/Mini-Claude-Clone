@@ -113,6 +113,7 @@ open http://localhost:8080
 | `GET/POST /api/chats`, `GET/PATCH/DELETE /api/chats/{id}` | Bearer JWT | sidebar, history, rename, delete |
 | `POST /api/chats/{id}/messages` | Bearer JWT | send or regenerate; SSE `meta`/`delta`/`error`/`done` |
 | `POST /api/chats/{id}/stop` | Bearer JWT | Stop backstop |
+| `GET /api/usage?chat_id=` | Bearer JWT | usage meter: per-minute limits left (buckets read without spending, time until full) and the chat's context window (`used`, `total`, `budget`, `dropped`) |
 | `GET /api/search?q=` | Bearer JWT | OpenSearch, filtered by the caller's `sub` |
 | `/health`, `/ready`, `/metrics` | none | liveness, readiness (503 + Retry-After while the model loads), Prometheus |
 
@@ -217,7 +218,7 @@ Why these keys:
 
 ## Testing
 
-`make test` runs 85 tests in about 55 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
+`make test` runs 93 tests in about 55 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
 
 | Suite | Covers |
 |---|---|
@@ -226,6 +227,7 @@ Why these keys:
 | `test_llm_client.py` | stream + usage, first-token and inter-token timeouts, crash mid-stream, context exceeded → 413, unreachable, `/tokenize` + fallback |
 | `test_gateway.py` | `/v1/chat` contract and key, JSON heartbeats (C), queue full → 429 (A), long lane (B), disconnect frees the slot (C), no secret (D), 413, readiness, chat flow + events, isolation, rename/delete, idempotent replay, Stop, one-at-a-time, crash mid-stream (I), regenerate, overflow retry (H), trimming, **slow DynamoDB doesn't stall streams**, metrics |
 | `test_v1_access.py` | `V1_AUTH` open / CIDR allowlist (rightmost `X-Forwarded-For`) / OAuth client credentials (bad secret, wrong grant, wrong scope, UI and machine tokens not interchangeable), token endpoint hidden when off, open `/debug` without prompt text, origin check only on UI paths, fast answer = plain JSON, fast failure = real 502, wall-clock heartbeat while tokens flow, late failure = error body, `SIM_*` faults (503, stream cut, delays), `SIM_*` refused in ECS |
+| `test_usage.py` | limits from the environment (empty = default), nonsense limits refused at startup; usage meter: login required, fresh user = all full, one message lowers rpm/itpm and refunds otpm, context matches trimming, someone else's chat = 404, limits off |
 | `test_worker.py` | title end to end, rename wins, no capacity → no receive (no DLQ), index + delete, late index after delete, failing handler → DLQ |
 
 ---
@@ -394,7 +396,7 @@ infra/local/                    Prometheus, Grafana dashboard, ALB-like idle-tim
 load-test/                      course containment + collapse (with x-api-key), TTFT ramp + processor.js
 scripts/                        measure_throughput, break_scenarios (course), break_local (H-K), llm_auth (key/OAuth),
                                  run_evidence.sh, summarize_artillery, seed (S3 upload)
-tests/                          fake_llama + 85 tests
+tests/                          fake_llama + 93 tests
 make.ps1                        Windows PowerShell port of the Makefile (results go to results/windows/)
 results/                        evidence from machine A (macOS); results/windows/ from machine B (Windows)
 ```

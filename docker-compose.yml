@@ -113,7 +113,18 @@ services:
       JSON_HEARTBEAT_S: ${JSON_HEARTBEAT_S:-5}
       SAFETY_MODE: ${SAFETY_MODE:-off}
       DEMO_SECRET_IN_PROMPT: ${DEMO_SECRET_IN_PROMPT:-false}
+      # limits (.env; empty = the default in claude_common/config.py). Per minute, per user:
       LIMITS_ENABLED: ${LIMITS_ENABLED:-true}
+      LIMIT_RPM: ${LIMIT_RPM:-}
+      LIMIT_ITPM: ${LIMIT_ITPM:-}
+      LIMIT_OTPM: ${LIMIT_OTPM:-}
+      LIMIT_V1_RPM: ${LIMIT_V1_RPM:-}
+      LIMIT_V1_ITPM: ${LIMIT_V1_ITPM:-}
+      LIMIT_V1_OTPM: ${LIMIT_V1_OTPM:-}
+      MAX_CONCURRENT_PER_USER: ${MAX_CONCURRENT_PER_USER:-}
+      DEFAULT_MAX_TOKENS: ${DEFAULT_MAX_TOKENS:-}
+      MAX_TOKENS_CAP: ${MAX_TOKENS_CAP:-}
+      LONG_PROMPT_LANES: ${LONG_PROMPT_LANES:-}
       SEARCH_URL: ${SEARCH_URL:-}
       EXPOSE_DEBUG: "true"
       DEBUG_OPEN: ${DEBUG_OPEN:-true}
