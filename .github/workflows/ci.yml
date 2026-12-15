@@ -25,13 +25,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements-dev.txt
-      - uses: actions/setup-node@v4          # aws-cdk-lib (CDK template tests) runs on node
+      - uses: actions/setup-node@v7          # aws-cdk-lib (CDK template tests) runs on node
         with:
           node-version: "22"
       - run: python -m pip install -r requirements-dev.txt
@@ -45,13 +45,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements-dev.txt
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - run: python -m pip install -r requirements-dev.txt && npm install -g aws-cdk@2
@@ -62,8 +62,16 @@ jobs:
         run: docker compose config -q
       - name: web UI script parses
         run: node --check services/web/app.js
-      - name: shell scripts parse
-        run: for f in services/inference/entrypoint.sh $(git ls-files 'scripts/*.sh'); do sh -n "$f"; done
+      - name: shell scripts parse (each with the shell its first line names)
+        # entrypoint.sh is POSIX sh: the llama image's /bin/sh is dash, as here. run_evidence.sh and
+        # ttft_ramp.sh are bash (arrays); dash rejects them, macOS's sh (bash) would accept anything.
+        run: |
+          for f in services/inference/entrypoint.sh $(git ls-files 'scripts/*.sh'); do
+            case "$(head -1 "$f")" in
+              *bash*) bash -n "$f" ;;
+              *)      sh -n "$f" ;;
+            esac || { echo "syntax error in $f"; exit 1; }
+          done
       - name: line endings (the containers need LF; .gitattributes enforces it)
         run: |
           if git ls-files --eol | grep -E '^i/crlf' | grep -vE '\.ps1$'; then
@@ -75,7 +83,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: parse make.ps1
         shell: pwsh
         run: |
