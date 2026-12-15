@@ -53,6 +53,15 @@ class Settings:
     long_prompt_lanes: int = field(default_factory=lambda: _int("LONG_PROMPT_LANES", 1))
     default_max_tokens: int = field(default_factory=lambda: _int("DEFAULT_MAX_TOKENS", 512))
     max_tokens_cap: int = field(default_factory=lambda: _int("MAX_TOKENS_CAP", 1024))
+    # projects: instructions share the 4,096-token slot with history, so they are capped
+    project_instructions_max_tokens: int = field(default_factory=lambda: _int("PROJECT_INSTRUCTIONS_MAX_TOKENS", 500))
+    max_projects: int = field(default_factory=lambda: _int("MAX_PROJECTS", 50))
+    # project knowledge (uploaded text files, searched per message)
+    knowledge_max_file_kb: int = field(default_factory=lambda: _int("KNOWLEDGE_MAX_FILE_KB", 512))
+    knowledge_max_project_kb: int = field(default_factory=lambda: _int("KNOWLEDGE_MAX_PROJECT_KB", 2048))
+    knowledge_max_files: int = field(default_factory=lambda: _int("KNOWLEDGE_MAX_FILES", 20))
+    knowledge_max_tokens: int = field(default_factory=lambda: _int("KNOWLEDGE_MAX_TOKENS", 800))
+    knowledge_top_k: int = field(default_factory=lambda: _int("KNOWLEDGE_TOP_K", 3))
     ping_interval_s: float = field(default_factory=lambda: _float("PING_INTERVAL_S", 15.0))
     json_heartbeat_s: float = field(default_factory=lambda: _float("JSON_HEARTBEAT_S", 5.0))
 

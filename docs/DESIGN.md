@@ -91,7 +91,8 @@ open http://localhost:8080
 
 | Command | What |
 |---|---|
-| `make up-all` | core stack + OpenSearch + Prometheus/Grafana (http://localhost:3000) |
+| `make up-all` | core stack + OpenSearch + Prometheus/Grafana (http://localhost:3000); the only target that turns chat search on (`SEARCH_URL`) |
+| `make reindex` | one-off backfill: index every existing chat into OpenSearch (chats written while search was off); safe to repeat |
 | `make test` | pytest: units, store (moto), thin client and gateway end to end with a fake llama-server, worker |
 | `make capacity` | `measure_throughput.py` → the Artillery numbers for the TAs (see below) |
 | `make loadtest` | course containment + collapse files, and a streaming TTFT ramp (1→16 users) |
@@ -110,10 +111,12 @@ open http://localhost:8080
 | `POST /v1/chat` | `V1_AUTH`: `x-api-key`, OAuth bearer, or none (`open`) | **Course contract**: same body/response/SSE events as the W12 base (TA load tests) |
 | `POST /oauth2/token` | HTTP Basic client id + secret | OAuth2 client-credentials grant for `/v1/chat` (local issuer; Cognito's token URL on AWS) |
 | `GET /debug/slots`, `/debug/metrics`, `/debug/config` | none (`DEBUG_OPEN`) | the course notebook's checks; slots reduced to id / n_ctx / is_processing |
-| `GET/POST /api/chats`, `GET/PATCH/DELETE /api/chats/{id}` | Bearer JWT | sidebar, history, rename, delete |
+| `GET/POST /api/chats`, `GET/PATCH/DELETE /api/chats/{id}` | Bearer JWT | sidebar, history, rename, delete; `POST {project_id}` starts a chat in a project, `PATCH {project_id: id or null}` moves it |
+| `GET/POST /api/projects`, `GET/PATCH/DELETE /api/projects/{id}` | Bearer JWT | projects: name + instructions (exact tokens, 413 over `PROJECT_INSTRUCTIONS_MAX_TOKENS`); `GET` one = project + its chats + files; delete = project now, chats and files async |
+| `GET/POST /api/projects/{id}/files`, `DELETE /api/projects/{id}/files/{file_id}` | Bearer JWT | project files: upload `{name, content}` (UTF-8 text as JSON; 413 over the file or project cap, 409 over the file count, 415 binary) |
 | `POST /api/chats/{id}/messages` | Bearer JWT | send or regenerate; SSE `meta`/`delta`/`error`/`done` |
 | `POST /api/chats/{id}/stop` | Bearer JWT | Stop backstop |
-| `GET /api/usage?chat_id=` | Bearer JWT | usage meter: per-minute limits left (buckets read without spending, time until full) and the chat's context window (`used`, `total`, `budget`, `dropped`) |
+| `GET /api/usage?chat_id=` | Bearer JWT | usage meter: per-minute limits left (buckets read without spending, time until full) and the chat's context window (`used`, `total`, `budget`, `dropped`, `instructions`, `knowledge_max`) |
 | `GET /api/search?q=` | Bearer JWT | OpenSearch, filtered by the caller's `sub` |
 | `/health`, `/ready`, `/metrics` | none | liveness, readiness (503 + Retry-After while the model loads), Prometheus |
 
@@ -183,7 +186,10 @@ curl -s localhost:8000/v1/chat -H "x-api-key: $(make -s apikey)" -H 'Content-Typ
 ### Persistence: DynamoDB single table
 | Item | PK | SK | Notes |
 |---|---|---|---|
-| chat | `USER#{sub}` | `CHAT#{chat_id}` | title, `title_source` (auto/user); GSI1 = `USER#{sub}` / `UPD#{iso}#{chat_id}` |
+| chat | `USER#{sub}` | `CHAT#{chat_id}` | title, `title_source` (auto/user); GSI1 = `USER#{sub}` / `UPD#{iso}#{chat_id}`; in a project also `project_id` and GSI2 = `PROJECT#{id}` / `UPD#{iso}#{chat_id}` |
+| project | `USER#{sub}` | `PROJECT#{project_id}` | name, instructions, `instructions_tokens` (counted with `/tokenize` when saved), file quota (`knowledge_files`, `knowledge_bytes`), `knowledge_version` |
+| project file | `PROJECT#{project_id}` | `FILE#{file_id}` | name, bytes, passages, tokens, status `processing`/`ready` |
+| file passage | `PROJECT#{project_id}` | `CHUNK#{file_id}#{nnnnn}` | text (~1,200 chars), exact tokens |
 | message | `CHAT#{chat_id}` | `MSG#{ulid}` | role, content, tokens, status (complete/stopped/error/blocked), ttft, tok/s |
 | idempotency | `CHAT#{chat_id}` | `IDEMP#{client_msg_id}` | `in_flight` with its own 2-min expiry, so a crashed gateway can't block retries; `done` replays |
 | rate bucket | `USER#{sub}` | `LIMIT#{rpm,itpm,otpm}` | tokens, last, version (optimistic concurrency) |
@@ -191,14 +197,27 @@ curl -s localhost:8000/v1/chat -H "x-api-key: $(make -s apikey)" -H 'Content-Typ
 
 Why these keys:
 - The sidebar is one Query on GSI1, newest first.
+- A project's chats are one Query on GSI2, a **sparse** index: only chats in a project carry `GSI2PK`, so other chats cost nothing there. The projects list is one Query on `USER#{sub}` with `begins_with PROJECT#`.
+- A project's files and passages are one Query on its own partition, so the gateway loads a project's knowledge in one (paged) call.
+- Project instructions are appended to the system prompt and counted in the context budget, so they are capped (`PROJECT_INSTRUCTIONS_MAX_TOKENS`, default 500; the gateway refuses at startup a cap that leaves no room for a chat). A chat whose project was just deleted gets no instructions until the worker removes it.
 - Opening a chat is one Query on the chat's own partition.
 - Ownership is one GetItem.
 - ULIDs (monotonic within a process) sort messages by time.
 - Every boto3 call runs in a thread (`asyncio.to_thread`), so a slow DynamoDB call never stalls the other streams. A test checks the inter-token gap.
 
+### Project files (knowledge)
+- **Upload:** the quota is taken first, atomically, with a conditional update on the project item (bytes and file count). Then the file is written as `processing`, its passages with exact token counts (`/tokenize`, 8 at a time), the file as `ready`, and a new `knowledge_version`. Only `ready` files are searched, so a half-written or half-deleted file is never used. A failed upload gives the quota back.
+- **Per message:** BM25 over the project's passages (the file name counts as part of each passage). The best passages that fit `KNOWLEDGE_MAX_TOKENS` (800) go in front of the question, at most `KNOWLEDGE_TOP_K` (3). If the message plus passages cannot fit the window, the message goes without them rather than failing.
+- **Cache:** the gateway keeps the BM25 index of up to 8 projects in memory, keyed by `knowledge_version`. Any file change writes a new version, so a stale index is never used. The gateway is pinned to one task, so an in-process cache is enough.
+- **Why not OpenSearch or embeddings:** OpenSearch runs only in the optional `search` profile, and its index is updated asynchronously (worker + 1 s refresh). In memory, BM25 over at most 2 MB of text takes milliseconds, and a file is searchable as soon as it is saved. Embeddings would need a second model on the same CPU. The cost: keyword search finds words, not meanings.
+- **Prompt injection:** files are data. Passages go into the user turn, under a header that says to ignore instructions inside them, never into the system prompt. The saved user message is the user's own text, so old passages are not replayed in later turns (and the history stays small).
+- **Cost:** a message with passages has a longer prompt. Above `LONG_PROMPT_TOKENS` (1,500) it takes the long-prompt lane, which allows one long prefill at a time.
+- **Limits (`.env`):** `KNOWLEDGE_MAX_FILE_KB` 512, `KNOWLEDGE_MAX_PROJECT_KB` 2048, `KNOWLEDGE_MAX_FILES` 20, `KNOWLEDGE_MAX_TOKENS` 800, `KNOWLEDGE_TOP_K` 3. The gateway refuses at startup a mix that leaves no room for the chat. nginx allows 2 MB request bodies on `/api`.
+- **Not yet:** PDF and Word files (they need a parser; text files only for now).
+
 ### Async work: two SQS queues + DLQs
 - **titles queue** (`chat.created`, maxReceiveCount 5): the worker **checks capacity first, then receives**. It generates the title through the gateway's `/internal/complete` at background priority, so there is one admission path and no race with users. Busy periods don't burn receive counts or push good jobs to the DLQ.
-- **events queue** (`message.completed`, `chat.deleted`, maxReceiveCount 3): indexing and deletes need no model.
+- **events queue** (`message.completed`, `chat.deleted`, `project.deleted`, maxReceiveCount 3): indexing and deletes need no model. `project.deleted` removes each of the project's chats (meta first, then messages and search documents), then the project's files and passages; a redelivery after a crash finds the remaining ones in GSI2.
 - **Ordering safety:** the title write is conditional on `attribute_exists AND title_source = auto`, so it can't resurrect a deleted chat or overwrite a rename. Indexing skips deleted chats, and the document id is the message ULID, so redelivery doesn't duplicate.
 
 ### Auth and limits
@@ -218,7 +237,7 @@ Why these keys:
 
 ## Testing
 
-`make test` runs 93 tests in about 55 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
+`make test` runs 115 tests in about 65 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
 
 | Suite | Covers |
 |---|---|
@@ -228,7 +247,9 @@ Why these keys:
 | `test_gateway.py` | `/v1/chat` contract and key, JSON heartbeats (C), queue full → 429 (A), long lane (B), disconnect frees the slot (C), no secret (D), 413, readiness, chat flow + events, isolation, rename/delete, idempotent replay, Stop, one-at-a-time, crash mid-stream (I), regenerate, overflow retry (H), trimming, **slow DynamoDB doesn't stall streams**, metrics |
 | `test_v1_access.py` | `V1_AUTH` open / CIDR allowlist (rightmost `X-Forwarded-For`) / OAuth client credentials (bad secret, wrong grant, wrong scope, UI and machine tokens not interchangeable), token endpoint hidden when off, open `/debug` without prompt text, origin check only on UI paths, fast answer = plain JSON, fast failure = real 502, wall-clock heartbeat while tokens flow, late failure = error body, `SIM_*` faults (503, stream cut, delays), `SIM_*` refused in ECS |
 | `test_usage.py` | limits from the environment (empty = default), nonsense limits refused at startup; usage meter: login required, fresh user = all full, one message lowers rpm/itpm and refunds otpm, context matches trimming, someone else's chat = 404, limits off |
-| `test_worker.py` | title end to end, rename wins, no capacity → no receive (no DLQ), index + delete, late index after delete, failing handler → DLQ |
+| `test_projects.py` | login required, ownership (another user's project = 404), rename keeps instructions, instructions reach the system prompt and add exactly their tokens to the prompt and the usage meter, edits apply to the next message, over the cap = 413 (and the old instructions stay), project limit, move in/out/to someone else's project, newest first, delete removes only the project's chats (worker), old tables get GSI2, a cap with no room stops startup |
+| `test_knowledge.py` | chunking keeps every character, BM25 finds the matching passage and nothing for unrelated or stopword-only questions, the file name counts, the token budget, the version-keyed cache; upload/list/delete and ownership, path stripped from the name, caps (file 413, project 413, count 409, binary 415, empty 422), passages reach the model in front of this question only (not the system prompt, not saved, not replayed), sources saved on the answer, deleting a file stops it being used at once, chats outside the project never see it, usage shows the room for passages, deleting the project deletes its files, settings that leave no room stop startup |
+| `test_worker.py` | title end to end, rename wins, no capacity → no receive (no DLQ), index + delete, late index after delete, failing handler → DLQ, reindex backfills every user's chats and a second run does not duplicate |
 
 ---
 
@@ -358,7 +379,7 @@ Measured with the preset (`results/sim-*`):
 Plan:
 - **Model:** S3 bucket outside the stack + the existing init container (S3 → task volume). EFS is rejected, because page-ins over NFS slow the first tokens.
 - **Network:** S3 gateway VPC endpoint (no NAT fees for the model pull). Gateway → llama via Cloud Map DNS (no internal ALB idle timeout in the stream path, and about $16/mo saved). Public ALB idle timeout 300 s.
-- **Data and events:** DynamoDB table (+GSI, TTL), two SQS queues with DLQ alarms, OpenSearch t3.small behind `-c search=true`.
+- **Data and events:** DynamoDB table (GSI1 sidebar + GSI2 project chats, TTL), two SQS queues with DLQ alarms, OpenSearch t3.small behind `-c search=true`.
 - **Auth and UI:** Cognito (self sign-up). The UI on S3 + CloudFront, with `/api/*` → ALB using CachingDisabled + forwarded `Authorization` and an origin-verify secret from Secrets Manager.
 - **`/v1/chat` access:** `V1_AUTH=oauth,open`. Open keeps the professor's keyless files working; OAuth uses a Cognito app client with a secret (client-credentials grant) and a resource server scope `mini-claude/chat`, its client id passed as `OAUTH_CLIENT_IDS`.
 - **Config:** the OAuth client secret and the origin-verify secret in Secrets Manager, tunables in SSM.
@@ -384,11 +405,12 @@ Scale inference to 0 overnight with `make aws-sleep`.
 ## Repo layout
 
 ```
-services/common/claude_common/  config, llm_client (thin client), admission, context, store, ratelimit,
+services/common/claude_common/  config, llm_client (thin client), admission, context, store, ratelimit, knowledge,
                                  auth, safety, events, search, metrics, ids, local_setup
 services/gateway/app/           main (ASGI app), core (generate + heartbeat), routes_chat, routes_v1,
-                                 routes_internal, guards (limits, metrics), state (wiring)
-services/worker/worker.py       titles / index / delete consumer
+                                 routes_projects, routes_knowledge, routes_internal, guards (limits, metrics),
+                                 state (wiring)
+services/worker/worker.py       titles / index / delete consumer; reindex.py = one-off search backfill
 services/inference/             llama-server image (b12973, arm64|amd64) + entrypoint (all flags)
 services/model_fetcher/         S3 -> task volume init container (AWS, from W12)
 services/web/                   UI (index.html, app.js, styles.css, vendor/) + nginx.conf
@@ -396,7 +418,7 @@ infra/local/                    Prometheus, Grafana dashboard, ALB-like idle-tim
 load-test/                      course containment + collapse (with x-api-key), TTFT ramp + processor.js
 scripts/                        measure_throughput, break_scenarios (course), break_local (H-K), llm_auth (key/OAuth),
                                  run_evidence.sh, summarize_artillery, seed (S3 upload)
-tests/                          fake_llama + 93 tests
+tests/                          fake_llama + 115 tests
 make.ps1                        Windows PowerShell port of the Makefile (results go to results/windows/)
 results/                        evidence from machine A (macOS); results/windows/ from machine B (Windows)
 ```

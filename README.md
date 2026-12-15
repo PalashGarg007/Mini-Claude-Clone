@@ -79,14 +79,16 @@
 - [x] Per-user limits: requests/min, input tokens/min, output tokens/min, one answer at a time
 - [x] Limits set from `.env` (`LIMIT_RPM`, `LIMIT_ITPM`, `LIMIT_OTPM`, `LIMIT_V1_*`, `MAX_CONCURRENT_PER_USER`, `DEFAULT_MAX_TOKENS`, `MAX_TOKENS_CAP`, queue settings); empty = default, nonsense values stop the gateway at startup
 - [x] Usage meter in the UI: what is left of each per-minute limit (sidebar), and how full the chat's context window is (under the message box)
+- [x] Projects: folders of chats with shared instructions (counted exactly, capped at 500 tokens, set from `.env`); move chats in and out; deleting a project deletes its chats in the background
+- [x] Project files: upload text files; each message gets the best matching passages (BM25 keyword search, at most 800 tokens) and the answer lists its sources
 - [x] Context management: exact token counts, trimming, UI notice, 413, retry-once on overflow
 - [x] Persistence: DynamoDB single table, idempotent sends, monotonic ULID ordering
 - [x] Async worker: auto titles, search indexing, chat deletion; SQS with DLQs
-- [x] Search: OpenSearch, always filtered to the signed-in user
+- [x] Search: OpenSearch, always filtered to the signed-in user; `make reindex` adds chats written while search was off
 - [x] Safety: no secret in the prompt by default; normalized filter with streaming hold-back
 - [x] Observability: Prometheus + Grafana dashboard (TTFT, tok/s, slots, queue, 429s); CloudWatch EMF for AWS
 - [x] Windows support: `make.ps1`, a PowerShell port of every Makefile target
-- [x] Tests: 93 pytest tests, Artillery load tests, 8 Break scenarios with before/after evidence
+- [x] Tests: 115 pytest tests, Artillery load tests, 8 Break scenarios with before/after evidence
 - [ ] AWS deployment (CDK): designed, waiting for sign-off
 
 ---
@@ -132,6 +134,10 @@
 
 **Step 9: usage meter.** We added a usage meter to the UI, like the one in Claude. The sidebar shows how much of each per-minute limit is left (messages, input tokens, output tokens) and when it is full again. Under the message box, a bar shows how much of the 3,456-token history budget the chat uses, and how many older messages are trimmed. It reads `GET /api/usage`, which looks at the token buckets without spending them. While an answer streams, the output meter drops by the reserved 512 tokens, and the unused part comes back when the answer ends.
 
+**Step 10: projects.** We added Projects, like Claude's. A project groups chats and holds instructions that go into the system prompt of every chat in it. The main constraint was the small context window: instructions share the 3,456-token history budget with the conversation. So the gateway counts them exactly with `/tokenize` when they are saved and refuses them above `PROJECT_INSTRUCTIONS_MAX_TOKENS` (500 by default, 413 above it), rather than cutting them silently. The usage meter shows their share. In DynamoDB, a project is one more item under the user, and a project's chats come from a second, sparse index (GSI2): only chats in a project carry its key, so a project's chat list is one query. Deleting a project uses the same worker queue as deleting a chat. Project knowledge files came next (step 11).
+
+**Step 11: project files.** A project can now hold text files (notes, docs, CSV, code). A 2B model with a 3,456-token budget cannot read whole files, so the gateway splits each file into passages of about 300 tokens and, for every message, puts the best few in front of the question (at most 800 tokens, 3 passages). The answer shows which passages it used ("Sources: team-handbook.md · part 1"). We first planned to search with OpenSearch, but it only runs in the optional `search` profile, and its index is updated asynchronously. So we store the passages in DynamoDB and rank them in the gateway with BM25, the same keyword ranking OpenSearch uses. At project size (at most 2 MB of text) that takes milliseconds, the index is cached per project, and a file is searchable as soon as it is saved. The trade-off: keyword search finds words, not meanings. Uploaded text is treated as data: the passages go into the user's turn under a header that says to ignore instructions inside them, never into the system prompt, and they are not saved into the chat history.
+
 ---
 
 ## 5. Test results
@@ -142,7 +148,7 @@ We tested on two machines, both **CPU only, 4 threads**:
 
 Both machines are faster than Fargate: the course notebook measured 19–33 aggregate tok/s there.
 
-**Unit and integration tests:** `make test` passes **93/93** in about 55 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
+**Unit and integration tests:** `make test` passes **115/115** in about 55 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
 
 **Capacity:**
 
@@ -235,14 +241,14 @@ open http://localhost:8080   # sign in with any name
 ```
 
 **Optional extras:**
-- `make up-all` adds OpenSearch, Grafana (http://localhost:3000) and Prometheus (http://localhost:9090).
+- `make up-all` adds OpenSearch (the sidebar's "Search chats" box), Grafana (http://localhost:3000) and Prometheus (http://localhost:9090). Chat search is on only with `make up-all`: plain `make up` leaves `SEARCH_URL` empty and hides the box. Messages are indexed as they are sent, so after switching search on, run `make reindex` once to add older chats.
 - `make up-open` also accepts `/v1/chat` with no credential, so the professor's files run unchanged.
 - `make up-aws-sim` caps the model's CPU and turns on the fault injection, so a local machine behaves like Fargate. `make up` turns it off again.
 
 **Test it:**
 
 ```bash
-make venv && make test                      # 93 tests, no Docker needed
+make venv && make test                      # 115 tests, no Docker needed
 make capacity                               # tok/s, max rate, Artillery settings for the TAs
 make loadtest                               # course containment + collapse, TTFT ramp
 make break-A                                # also break-B, -C, -D, -H, -I, -J, -K

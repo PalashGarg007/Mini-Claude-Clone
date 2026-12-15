@@ -1,9 +1,10 @@
 """Chat API for the web UI (Bearer JWT; user = token `sub`).
 
   GET    /api/chats                      sidebar, newest first (GSI1)
-  POST   /api/chats                      new chat
+  POST   /api/chats                      new chat {title?, project_id?}
   GET    /api/chats/{id}                 chat + messages
   PATCH  /api/chats/{id}                 rename (title_source=user: the worker never overwrites it)
+                                         and/or move {project_id: id | null}
   DELETE /api/chats/{id}                 delete meta now, messages/docs async (worker)
   POST   /api/chats/{id}/messages        send (or regenerate) -> SSE stream
   POST   /api/chats/{id}/stop            Stop button backstop (cancels the in-flight stream)
@@ -34,6 +35,8 @@ from claude_common.ratelimit import per_minute
 
 from .core import HEARTBEAT, GenRequest, Stats, Stopped, generate, with_heartbeat
 from .guards import record, refund_output, rejected, take_limits, too_many
+from .routes_knowledge import retrieve
+from .routes_projects import own_project, system_for
 from .state import current_user, get_state, log
 
 router = APIRouter(prefix="/api")
@@ -42,10 +45,12 @@ SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connecti
 
 class NewChat(BaseModel):
     title: Optional[str] = Field(default=None, max_length=120)
+    project_id: Optional[str] = Field(default=None, max_length=40)
 
 
-class Rename(BaseModel):
-    title: str = Field(min_length=1, max_length=120)
+class ChatPatch(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    project_id: Optional[str] = Field(default=None, max_length=40)   # null = take it out of its project
 
 
 class SendBody(BaseModel):
@@ -101,9 +106,13 @@ async def usage(request: Request, chat_id: Optional[str] = None, user=Depends(cu
     out = {"window_s": 60, "limits_enabled": s.limits_enabled, "limits": limits,
            "max_tokens_per_answer": s.default_max_tokens, "ctx_per_slot": s.ctx_per_slot, "context": None}
     if chat_id:
-        await _own_chat(st, user, chat_id)
+        chat = await _own_chat(st, user, chat_id)
         history = await st.store.list_messages(chat_id)
-        out["context"] = context_usage(await st.system_tokens(), history, s.default_max_tokens, s.ctx_per_slot)
+        _, system_tokens, project = await system_for(st, user["sub"], chat)
+        out["context"] = context_usage(system_tokens, history, s.default_max_tokens, s.ctx_per_slot)
+        out["context"]["instructions"] = project["instructions_tokens"] if project else 0
+        # excerpts from project files vary per message; this is the most they can take
+        out["context"]["knowledge_max"] = s.knowledge_max_tokens if project and project["knowledge_files"] else 0
     return out
 
 
@@ -120,7 +129,9 @@ async def list_chats(request: Request, limit: int = 50, cursor: Optional[str] = 
 @router.post("/chats", status_code=201)
 async def create_chat(body: NewChat, request: Request, user=Depends(current_user)):
     st = get_state(request)
-    return await st.store.create_chat(user["sub"], body.title or "New chat")
+    if body.project_id:
+        await own_project(st, user["sub"], body.project_id)
+    return await st.store.create_chat(user["sub"], body.title or "New chat", body.project_id or None)
 
 
 @router.get("/chats/{chat_id}")
@@ -131,9 +142,17 @@ async def get_chat(chat_id: str, request: Request, user=Depends(current_user)):
 
 
 @router.patch("/chats/{chat_id}")
-async def rename_chat(chat_id: str, body: Rename, request: Request, user=Depends(current_user)):
+async def update_chat(chat_id: str, body: ChatPatch, request: Request, user=Depends(current_user)):
     st = get_state(request)
-    if not await st.store.rename_chat(user["sub"], chat_id, body.title.strip()):
+    move = "project_id" in body.model_fields_set
+    if body.title is None and not move:
+        raise HTTPException(status_code=422, detail="nothing to change")
+    await _own_chat(st, user, chat_id)
+    if move and body.project_id:
+        await own_project(st, user["sub"], body.project_id)
+    if body.title is not None and not await st.store.rename_chat(user["sub"], chat_id, body.title.strip()):
+        raise HTTPException(status_code=404, detail="chat not found")
+    if move and not await st.store.move_chat(user["sub"], chat_id, body.project_id or None):
         raise HTTPException(status_code=404, detail="chat not found")
     return await st.store.get_chat(user["sub"], chat_id)
 
@@ -207,8 +226,21 @@ async def send_message(chat_id: str, body: SendBody, request: Request, user=Depe
             new_tokens = await st.llm.tokenize(body.content)
 
         max_tokens = clamp_max_tokens(body.max_tokens, st.s.default_max_tokens, st.s.max_tokens_cap)
-        plan = plan_context(st.system_prompt, await st.system_tokens(), history, user_msg, new_tokens,
-                            max_tokens, st.s.ctx_per_slot)
+        system_prompt, system_tokens, project = await system_for(st, sub, chat)   # + project instructions
+        # project files: the best excerpts go in front of the question (this turn only; the
+        # saved message keeps the user's own text). If they cannot fit, send without them.
+        block, used_sources = await retrieve(st, project, user_msg["content"])
+        plan = None
+        if block:
+            asked = {"role": "user", "content": block + user_msg["content"]}
+            try:
+                plan = plan_context(system_prompt, system_tokens, history, asked,
+                                    new_tokens + await st.llm.tokenize(block), max_tokens, st.s.ctx_per_slot)
+            except PromptTooLarge:
+                used_sources = []
+        if plan is None:
+            plan = plan_context(system_prompt, system_tokens, history, user_msg, new_tokens,
+                                max_tokens, st.s.ctx_per_slot)
         reason = st.safety.check_input([user_msg])
         if reason:
             raise HTTPException(status_code=400, detail={"error": "blocked", "reason": reason})
@@ -236,7 +268,8 @@ async def send_message(chat_id: str, body: SendBody, request: Request, user=Depe
     gr = GenRequest(route="chat", principal=sub, messages=plan.messages, max_tokens=max_tokens,
                     prompt_tokens=plan.prompt_tokens, priority=USER, queue_timeout=st.s.queue_timeout_s)
     first_exchange = not history and not body.regenerate and chat.get("title_source") == "auto"
-    return StreamingResponse(_chat_stream(st, sub, chat_id, body, gr, plan, user_msg, holder, first_exchange),
+    return StreamingResponse(_chat_stream(st, sub, chat_id, body, gr, plan, user_msg, holder, first_exchange,
+                                          used_sources),
                              media_type="text/event-stream", headers=SSE_HEADERS)
 
 
@@ -247,7 +280,8 @@ async def _replay(result: dict):
     yield _sse({"type": "done", "message": result, "replay": True})
 
 
-async def _chat_stream(st, sub, chat_id, body, gr: GenRequest, plan, user_msg, holder, first_exchange):
+async def _chat_stream(st, sub, chat_id, body, gr: GenRequest, plan, user_msg, holder, first_exchange,
+                       used_sources=None):
     control: asyncio.Queue = asyncio.Queue()
     st.active[chat_id] = control
     assistant_id = ulid()
@@ -262,7 +296,8 @@ async def _chat_stream(st, sub, chat_id, body, gr: GenRequest, plan, user_msg, h
 
     renewer = asyncio.create_task(renew())
     yield _sse({"type": "meta", "user_message_id": user_msg.get("message_id"), "assistant_message_id": assistant_id,
-                "dropped": plan.dropped, "prompt_tokens": plan.prompt_tokens, "budget": plan.budget})
+                "dropped": plan.dropped, "prompt_tokens": plan.prompt_tokens, "budget": plan.budget,
+                "sources": used_sources or []})
     try:
         for attempt in (1, 2):   # attempt 2 only if llama says the context is exceeded before any text
             try:
@@ -299,18 +334,18 @@ async def _chat_stream(st, sub, chat_id, body, gr: GenRequest, plan, user_msg, h
         status = "stopped"
         with anyio.CancelScope(shield=True):    # anyio cancellation is level-triggered: shield the save
             await _finalize(st, sub, chat_id, body, gr, stats, assistant_id, parts, status, holder,
-                            renewer, first_exchange, user_msg)
+                            renewer, first_exchange, user_msg, used_sources)
         raise
     with anyio.CancelScope(shield=True):
         message = await _finalize(st, sub, chat_id, body, gr, stats, assistant_id, parts, status, holder,
-                                  renewer, first_exchange, user_msg)
+                                  renewer, first_exchange, user_msg, used_sources)
     if error:
         yield _sse(dict(type="error", **error))
     yield _sse({"type": "done", "status": status, "message": message, "stats": stats.public()})
 
 
 async def _finalize(st, sub, chat_id, body, gr, stats, assistant_id, parts, status, holder, renewer,
-                    first_exchange, user_msg) -> Optional[dict]:
+                    first_exchange, user_msg, used_sources=None) -> Optional[dict]:
     """Runs exactly once per send, shielded from cancellation: save what was generated,
     settle the limits, release the lease, emit events."""
     st.active.pop(chat_id, None)
@@ -323,7 +358,7 @@ async def _finalize(st, sub, chat_id, body, gr, stats, assistant_id, parts, stat
             message = await st.store.put_message(
                 chat_id, "assistant", text, stats.output_tokens, status=status, message_id=assistant_id,
                 extra={"ttft_ms": stats.ttft_ms, "total_ms": stats.total_ms, "tokens_per_second": stats.tokens_per_second,
-                       "finish_reason": stats.finish_reason})
+                       "finish_reason": stats.finish_reason, "sources": used_sources or None})
         await st.store.touch_chat(sub, chat_id, stats.prompt_tokens)
         result = message or {"message_id": None, "content": "", "status": status}
         if status in ("complete", "stopped", "blocked") or text:

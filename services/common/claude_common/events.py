@@ -3,6 +3,7 @@
   titles queue  chat.created        {sub, chat_id}            -> title (needs a model slot)
   events queue  message.completed   {sub, chat_id, message_ids} -> index into OpenSearch
                 chat.deleted        {sub, chat_id}            -> delete messages + docs
+                project.deleted     {sub, project_id}         -> delete its chats, then as chat.deleted
 
 Why two: title jobs need llama-server and must wait for spare capacity; the worker
 only receives from the titles queue when a slot is free, so busy periods never burn

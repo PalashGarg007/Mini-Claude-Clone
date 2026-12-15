@@ -9,7 +9,7 @@ import boto3
 from botocore.exceptions import ClientError, EndpointConnectionError
 
 from .config import Settings
-from .store import create_table
+from .store import create_table, ensure_indexes
 
 EVENTS_MAX_RECEIVE = 3   # index/delete: 3 real failures -> DLQ (Week 5 default)
 TITLES_MAX_RECEIVE = 5   # titles may be retried when the gateway is momentarily busy
@@ -48,6 +48,10 @@ def main() -> int:
         except ClientError:
             pass  # DynamoDB Local may not support TTL; harmless locally
         print(json.dumps({"component": "setup", "event": "table_created", "table": s.table_name}), flush=True)
+    else:
+        added = ensure_indexes(ddb, s.table_name)
+        if added:
+            print(json.dumps({"component": "setup", "event": "indexes_added", "indexes": added}), flush=True)
 
     sqs = boto3.client("sqs", region_name=s.aws_region, endpoint_url=s.sqs_endpoint or None)
     for name, max_receive in ((s.queue_name, EVENTS_MAX_RECEIVE), (s.title_queue_name, TITLES_MAX_RECEIVE)):

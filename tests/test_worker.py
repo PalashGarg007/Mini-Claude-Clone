@@ -122,3 +122,25 @@ async def test_failing_handler_ends_in_dlq(worker_env, monkeypatch):
     await w.events_once(wait_s=0)
     dlq = aws["sqs"].get_queue_attributes(QueueUrl=aws["dlq_url"], AttributeNames=["All"])["Attributes"]
     assert dlq["ApproximateNumberOfMessages"] == "1"
+
+
+async def test_reindex_backfills_chats_written_while_search_was_off(worker_env):
+    """Messages sent while SEARCH_URL was empty are not indexed; reindex.py puts them in,
+    for every user, and a second run overwrites instead of duplicating (_id = message ULID)."""
+    from reindex import reindex
+    w, aws, gateway = worker_env
+    _, chat_a = _send_chat(gateway, "rita", "How does consistent hashing work?")
+    _, chat_b = _send_chat(gateway, "sam", "What is a write-ahead log?")
+    search = FakeSearch()
+    search.ensure_index = _noop
+    assert await reindex(aws["store"], search) == {"chats": 2, "messages": 4}
+    assert await reindex(aws["store"], search) == {"chats": 2, "messages": 4}
+    assert len(search.docs) == 4
+    by_chat = {d["chat_id"]: d["sub"] for d in search.docs.values()}
+    assert set(by_chat) == {chat_a["chat_id"], chat_b["chat_id"]} and by_chat[chat_a["chat_id"]] != by_chat[chat_b["chat_id"]]
+    assert {d["text"] for d in search.docs.values() if d["role"] == "user"} == {
+        "How does consistent hashing work?", "What is a write-ahead log?"}
+
+
+async def _noop():
+    return None

@@ -10,6 +10,8 @@ const $ = (sel) => document.querySelector(sel);
 const state = {
   config: null, token: null, username: null, refreshToken: null,
   chats: [], current: null, messages: [], streaming: null, searchTimer: null, usage: null,
+  projects: [], project: null, projectChats: [], instrMax: 500,   // project = the open project page
+  files: [], fileLimits: null,
 };
 
 // ------------------------------------------------------------------ API
@@ -117,20 +119,24 @@ async function signup() {
 
 function logout() {
   localStorage.removeItem("mcc.session");
-  Object.assign(state, { token: null, username: null, refreshToken: null, chats: [], current: null, messages: [], usage: null });
+  Object.assign(state, { token: null, username: null, refreshToken: null, chats: [], current: null, messages: [], usage: null,
+                         projects: [], project: null, projectChats: [] });
   renderChatList(); renderMessages(); renderUsage(null);
   showLogin();
 }
 
 // ------------------------------------------------------------------ chats
 async function loadChats() {
-  const data = await json("/api/chats?limit=100");
+  const [data, pj] = await Promise.all([json("/api/chats?limit=100"), json("/api/projects")]);
   state.chats = data.chats;
+  state.projects = pj.projects; state.instrMax = pj.instructions_max_tokens;
   renderChatList();
   refreshUsage();
 }
 
 function renderChatList(results) {
+  // background refreshes (titles, usage) must not wipe the results of an active search
+  if (results === undefined && $("#search").value.trim() && state.searchResults) results = state.searchResults;
   const nav = $("#chat-list");
   nav.textContent = "";
   if (results) {
@@ -141,6 +147,12 @@ function renderChatList(results) {
     results.forEach((r) => nav.appendChild(chatItem({ chat_id: r.chat_id, title: r.title }, r.snippet)));
     return;
   }
+  const ph = document.createElement("div");
+  ph.className = "chat-section with-action";
+  const phLabel = document.createElement("span"); phLabel.textContent = "Projects";
+  ph.append(phLabel, iconButton("+", "New project", createProject));
+  nav.appendChild(ph);
+  for (const p of state.projects) nav.appendChild(projectItem(p));
   let lastGroup = null;
   for (const chat of state.chats) {
     const group = dayGroup(chat.updated);
@@ -157,12 +169,23 @@ function dayGroup(iso) {
   return days < 1 ? "Today" : days < 2 ? "Yesterday" : days < 7 ? "Previous 7 days" : "Older";
 }
 
-function chatItem(chat, snippetHtml) {
+function chatItem(chat, snippetHtml, { showProject = true, date = false } = {}) {
   const row = document.createElement("div");
   row.className = "chat-item" + (state.current && state.current.chat_id === chat.chat_id ? " active" : "");
   const open = document.createElement("button");
   open.className = "open"; open.type = "button"; open.textContent = chat.title || "New chat";
   open.onclick = () => openChat(chat.chat_id);
+  const project = showProject && projectOf(chat);
+  if (project) {
+    const t = document.createElement("span");
+    t.className = "project-tag"; t.textContent = project.name;
+    open.appendChild(t);
+  }
+  if (date && chat.updated) {
+    const d = document.createElement("span");
+    d.className = "date"; d.textContent = new Date(chat.updated).toLocaleDateString();
+    row.appendChild(d);
+  }
   if (snippetHtml) {
     const s = document.createElement("span");
     s.className = "snippet";
@@ -172,11 +195,28 @@ function chatItem(chat, snippetHtml) {
   const menu = document.createElement("span");
   menu.className = "menu";
   const ren = iconButton("✎", "Rename", () => renameChat(chat));
+  const mov = iconButton("⇄", "Move to project", () => moveChat(chat));
   const del = iconButton("🗑", "Delete", () => deleteChat(chat));
-  menu.append(ren, del);
+  menu.append(ren, mov, del);
+  row.prepend(open);
+  row.append(menu);
+  return row;
+}
+
+function projectItem(p) {
+  const row = document.createElement("div");
+  row.className = "chat-item project-item" + (state.project && state.project.project_id === p.project_id ? " active" : "");
+  const open = document.createElement("button");
+  open.className = "open"; open.type = "button"; open.textContent = p.name;
+  open.onclick = () => openProject(p.project_id);
+  const menu = document.createElement("span");
+  menu.className = "menu";
+  menu.append(iconButton("✎", "Rename project", () => renameProject(p)), iconButton("🗑", "Delete project", () => deleteProject(p)));
   row.append(open, menu);
   return row;
 }
+
+const projectOf = (chat) => chat && chat.project_id ? state.projects.find((p) => p.project_id === chat.project_id) : null;
 
 function iconButton(label, title, fn) {
   const b = document.createElement("button");
@@ -190,42 +230,344 @@ async function openChat(chatId) {
   const data = await json("/api/chats/" + chatId);
   state.current = data.chat;
   state.messages = data.messages;
+  state.project = null;
   $("#search").value = "";
   renderChatList(); renderMessages(); refreshUsage();
   $("#app").classList.remove("sidebar-open");
   $("#input").focus();
 }
 
+// ------------------------------------------------------------------ dialogs
+// One styled modal for every rename / create / confirm / move (instead of the browser's
+// prompt() and confirm()). onSubmit runs while the dialog stays open: if it throws (the
+// server said 409, 413, ...), the error shows in the dialog and nothing is lost.
+// Enter saves (Ctrl/Cmd+Enter in a text area), Escape or a click outside cancels.
+function modal({ title, message = "", fields = [], confirm = "Save", danger = false, onSubmit = null }) {
+  return new Promise((resolve) => {
+    const dlg = $("#modal"), form = $("#modal-form"), box = $("#modal-fields"), ok = $("#modal-ok"), err = $("#modal-error");
+    $("#modal-title").textContent = title;
+    $("#modal-message").textContent = message;
+    $("#modal-message").hidden = !message;
+    err.hidden = true; err.textContent = "";
+    box.textContent = "";
+    ok.textContent = confirm;
+    ok.className = "btn " + (danger ? "btn-danger" : "btn-primary");
+    let busy = false, done = false;
+    const inputs = fields.map((f) => {
+      const label = document.createElement("label");
+      const caption = document.createElement("span");
+      caption.className = "field-label"; caption.textContent = f.label;
+      if (!f.required && f.type !== "select") {
+        const opt = document.createElement("span"); opt.className = "muted"; opt.textContent = " (optional)"; caption.appendChild(opt);
+      }
+      let el;
+      if (f.type === "select") {
+        el = document.createElement("select");
+        for (const [value, text] of f.options) {
+          const o = document.createElement("option"); o.value = value; o.textContent = text; el.appendChild(o);
+        }
+      } else if (f.multiline) {
+        el = document.createElement("textarea"); el.rows = f.rows || 4;
+      } else {
+        el = document.createElement("input"); el.type = "text"; el.autocomplete = "off";
+      }
+      el.name = f.name;
+      el.value = f.value || "";
+      if (f.placeholder) el.placeholder = f.placeholder;
+      if (f.maxLength) el.maxLength = f.maxLength;
+      label.append(caption, el);
+      if (f.hint) { const h = document.createElement("span"); h.className = "muted small"; h.textContent = f.hint; label.appendChild(h); }
+      box.appendChild(label);
+      return [f, el];
+    });
+    const values = () => Object.fromEntries(inputs.map(([f, el]) => [f.name, f.type === "select" ? el.value : el.value.trim()]));
+    const valid = () => inputs.every(([f, el]) => !f.required || el.value.trim());
+    const update = () => { ok.disabled = busy || !valid(); dlg.classList.toggle("busy", busy); };
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      form.onsubmit = dlg.oncancel = dlg.onclick = null;
+      dlg.close();
+      resolve(result);
+    };
+    inputs.forEach(([, el]) => {
+      el.addEventListener("input", () => { err.hidden = true; update(); });
+      if (el.tagName === "TEXTAREA") {
+        el.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); form.requestSubmit(); } });
+      }
+    });
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      if (busy || !valid()) return;
+      if (!onSubmit) { finish(fields.length ? values() : true); return; }
+      busy = true; update();
+      try {
+        const r = await onSubmit(values());
+        finish(r == null ? true : r);
+      } catch (e2) {
+        err.textContent = e2.message || "Something went wrong"; err.hidden = false;
+        busy = false; update();
+      }
+    };
+    $("#modal-cancel").onclick = () => { if (!busy) finish(null); };
+    dlg.oncancel = (e) => { e.preventDefault(); if (!busy) finish(null); };       // Escape
+    dlg.onclick = (e) => { if (e.target === dlg && !busy) finish(null); };         // click on the backdrop
+    update();
+    dlg.showModal();
+    const first = inputs.length && inputs[0][1];
+    if (first) { first.focus(); if (first.select && first.tagName === "INPUT") first.select(); } else ok.focus();
+  });
+}
+
 async function renameChat(chat) {
-  const title = prompt("Rename chat", chat.title);
-  if (!title || !title.trim()) return;
-  const updated = await json("/api/chats/" + chat.chat_id, { method: "PATCH", body: JSON.stringify({ title: title.trim() }) });
+  const updated = await modal({
+    title: "Rename chat",
+    fields: [{ name: "title", label: "Title", value: chat.title, required: true, maxLength: 120 }],
+    onSubmit: ({ title }) => title === chat.title ? null
+      : json("/api/chats/" + chat.chat_id, { method: "PATCH", body: JSON.stringify({ title }) }),
+  });
+  if (!updated || updated === true) return;
   if (state.current && state.current.chat_id === chat.chat_id) state.current = updated;
-  await loadChats(); renderTitle();
+  await loadChats(); renderTitle(); await refreshProjectView();
 }
 
 async function deleteChat(chat) {
-  if (!confirm('Delete "' + chat.title + '"? This cannot be undone.')) return;
-  await json("/api/chats/" + chat.chat_id, { method: "DELETE" });
+  const ok = await modal({
+    title: "Delete chat?", confirm: "Delete", danger: true,
+    message: "“" + chat.title + "” and all of its messages will be deleted. This cannot be undone.",
+    onSubmit: () => json("/api/chats/" + chat.chat_id, { method: "DELETE" }),
+  });
+  if (!ok) return;
   if (state.current && state.current.chat_id === chat.chat_id) newChat();
-  await loadChats();
+  await loadChats(); await refreshProjectView();
 }
 
 function newChat() {
   if (state.streaming) stopGeneration();
-  state.current = null; state.messages = [];
+  state.current = null; state.messages = []; state.project = null;
   renderChatList(); renderMessages(); refreshUsage();
   $("#input").focus();
 }
 
+// ------------------------------------------------------------------ projects
+// A project groups chats and adds its instructions to the system prompt of each of
+// them. The gateway counts the instructions exactly when they are saved and refuses
+// them (413) above the cap, because they share the 4,096-token window with the chat.
+async function openProject(projectId) {
+  if (state.streaming) stopGeneration();
+  const data = await json("/api/projects/" + projectId);
+  state.project = data.project; state.projectChats = data.chats; state.instrMax = data.instructions_max_tokens;
+  state.files = data.files; state.fileLimits = data.knowledge_limits;
+  state.current = null; state.messages = [];
+  $("#search").value = "";
+  renderChatList(); renderMessages(); refreshUsage();
+  $("#app").classList.remove("sidebar-open");
+}
+
+async function refreshProjectView() {
+  if (!state.project || state.current) return;
+  try { await openProject(state.project.project_id); } catch (_) { newChat(); }   // deleted meanwhile
+}
+
+async function createProject() {
+  const p = await modal({
+    title: "New project", confirm: "Create project",
+    fields: [
+      { name: "name", label: "Name", required: true, maxLength: 80, placeholder: "e.g. Database course" },
+      { name: "instructions", label: "Instructions", multiline: true, rows: 4, maxLength: 8000,
+        placeholder: "How should the model behave in this project? e.g. “You are a SQL tutor. Answer with short examples.”",
+        hint: "Added to every chat in the project. You can change them later." },
+    ],
+    onSubmit: (v) => json("/api/projects", { method: "POST", body: JSON.stringify(v) }),
+  });
+  if (!p || p === true) return;
+  await loadChats();
+  await openProject(p.project_id);
+}
+
+async function renameProject(p) {
+  const updated = await modal({
+    title: "Rename project",
+    fields: [{ name: "name", label: "Name", value: p.name, required: true, maxLength: 80 }],
+    onSubmit: ({ name }) => name === p.name ? null
+      : json("/api/projects/" + p.project_id, { method: "PATCH", body: JSON.stringify({ name }) }),
+  });
+  if (!updated || updated === true) return;
+  if (state.project && state.project.project_id === p.project_id) state.project = updated;
+  await loadChats(); renderMessages();
+}
+
+async function deleteProject(p) {
+  const ok = await modal({
+    title: "Delete project?", confirm: "Delete project", danger: true,
+    message: "“" + p.name + "” will be deleted with all of its chats and files. This cannot be undone.",
+    onSubmit: () => json("/api/projects/" + p.project_id, { method: "DELETE" }),
+  });
+  if (!ok) return;
+  const here = (state.project && state.project.project_id === p.project_id)
+    || (state.current && state.current.project_id === p.project_id);
+  if (here) newChat();
+  await loadChats();
+  setTimeout(loadChats, 2500);                       // the worker removes the chats in the background
+}
+
+// rough until saved; + the ~26-token header the gateway puts before the instructions
+const estimateTokens = (text) => ((text || "").trim() ? Math.ceil(text.trim().length / 3.5) + 26 : 0);
+
+function renderInstructionCount() {
+  const ta = $("#project-instructions"), p = state.project;
+  if (!p) return;
+  const changed = ta.value.trim() !== (p.instructions || "");
+  const n = changed ? estimateTokens(ta.value) : p.instructions_tokens;
+  const el = $("#instr-count");
+  el.textContent = (changed ? "~" : "") + n + " / " + state.instrMax + " tokens" + (changed ? " (estimate)" : "");
+  el.classList.toggle("over", n > state.instrMax);
+  $("#instr-save").disabled = !changed;
+}
+
+async function saveInstructions() {
+  const p = state.project, status = $("#instr-status");
+  if (!p) return;
+  status.textContent = "Saving…"; status.classList.remove("over");
+  try {
+    const updated = await json("/api/projects/" + p.project_id, {
+      method: "PATCH", body: JSON.stringify({ instructions: $("#project-instructions").value }) });
+    state.project = updated;
+    $("#project-instructions").value = updated.instructions;
+    status.textContent = "Saved. New messages in this project use them.";
+    const i = state.projects.findIndex((x) => x.project_id === updated.project_id);
+    if (i >= 0) state.projects[i] = updated;
+  } catch (e) {
+    status.textContent = e.message; status.classList.add("over");
+  }
+  renderInstructionCount();
+}
+
+function renderProject() {
+  const p = state.project;
+  $("#project-name").textContent = p.name;
+  const ta = $("#project-instructions");
+  if (ta.dataset.project !== p.project_id) {        // keep unsaved edits while the view re-renders
+    ta.value = p.instructions || ""; ta.dataset.project = p.project_id; $("#instr-status").textContent = "";
+  }
+  renderInstructionCount();
+  renderFiles();
+  const list = $("#project-chats");
+  list.textContent = "";
+  for (const c of state.projectChats) list.appendChild(chatItem(c, null, { showProject: false, date: true }));
+  if (!state.projectChats.length) {
+    const n = document.createElement("div");
+    n.className = "empty-note"; n.textContent = "No chats yet. Type below to start the first one.";
+    list.appendChild(n);
+  }
+}
+
+// ------------------------------------------------------------------ project files
+const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.ceil(n / 1024) + " KB" : n + " B");
+
+function renderFiles() {
+  const list = $("#file-list"), lim = state.fileLimits;
+  list.textContent = "";
+  for (const f of state.files) {
+    const row = document.createElement("div");
+    row.className = "file-row";
+    const name = document.createElement("span"); name.className = "fname"; name.textContent = f.name; name.title = f.name;
+    const meta = document.createElement("span"); meta.className = "fmeta";
+    meta.textContent = f.status === "ready" ? fmtBytes(f.bytes) + " · " + f.chunks + " passage" + (f.chunks === 1 ? "" : "s") : "processing…";
+    row.append(name, meta, iconButton("🗑", "Delete file", () => deleteFile(f)));
+    list.appendChild(row);
+  }
+  if (!state.files.length) {
+    const n = document.createElement("div"); n.className = "empty-note"; n.textContent = "No files yet.";
+    list.appendChild(n);
+  }
+  if (lim) {
+    const used = state.files.reduce((a, f) => a + f.bytes, 0);
+    $("#files-usage").textContent = fmtBytes(used) + " / " + fmtBytes(lim.max_project_kb * 1024) + " · "
+      + state.files.length + " / " + lim.max_files + " files";
+    $("#file-add").disabled = state.files.length >= lim.max_files;
+  }
+}
+
+async function uploadFiles(fileList) {
+  const p = state.project, status = $("#files-status"), lim = state.fileLimits;
+  if (!p) return;
+  const errors = [];
+  for (const file of fileList) {
+    if (lim && file.size > lim.max_file_kb * 1024) { errors.push(file.name + ": larger than " + lim.max_file_kb + " KB"); continue; }
+    status.classList.remove("over"); status.textContent = "Uploading " + file.name + "…";
+    try {
+      const content = await file.text();
+      if (content.includes("\u0000")) { errors.push(file.name + ": not a text file"); continue; }
+      await json("/api/projects/" + p.project_id + "/files", { method: "POST", body: JSON.stringify({ name: file.name, content }) });
+    } catch (e) { errors.push(file.name + ": " + e.message); }
+  }
+  $("#file-input").value = "";
+  if (state.project && state.project.project_id === p.project_id) await openProject(p.project_id);
+  status.textContent = errors.length ? errors.join("; ") : "Added. New messages in this project can use them.";
+  status.classList.toggle("over", errors.length > 0);
+}
+
+async function deleteFile(f) {
+  const pid = state.project.project_id;
+  const ok = await modal({
+    title: "Remove file?", confirm: "Remove", danger: true,
+    message: "“" + f.name + "” will be removed from this project. Chats in the project stop using it right away.",
+    onSubmit: () => json("/api/projects/" + pid + "/files/" + f.file_id, { method: "DELETE" }),
+  });
+  if (ok && state.project && state.project.project_id === pid) await openProject(pid);
+}
+
+function sourcesRow(list) {
+  const row = document.createElement("div");
+  row.className = "sources";
+  row.appendChild(document.createTextNode("Sources:"));
+  for (const s of list) {
+    const t = document.createElement("span");
+    t.className = "src"; t.textContent = s.name + " · part " + s.part;
+    t.title = "Passage " + s.part + " of " + s.name + " was added to the prompt (keyword score " + s.score + ")";
+    row.appendChild(t);
+  }
+  return row;
+}
+
+async function moveChat(chat) {
+  if (!state.projects.length) {
+    const go = await modal({ title: "No projects yet", confirm: "New project",
+                             message: "Create a project first, then move chats into it." });
+    if (go) await createProject();
+    return;
+  }
+  const updated = await modal({
+    title: "Move chat", confirm: "Move", message: "“" + chat.title + "”",
+    fields: [{ name: "project_id", label: "Project", type: "select", value: chat.project_id || "",
+               options: [["", "No project"], ...state.projects.map((p) => [p.project_id, p.name])] }],
+    onSubmit: ({ project_id }) => (project_id || null) === (chat.project_id || null) ? null
+      : json("/api/chats/" + chat.chat_id, { method: "PATCH", body: JSON.stringify({ project_id: project_id || null }) }),
+  });
+  if (!updated || updated === true) return;
+  if (state.current && state.current.chat_id === chat.chat_id) state.current = updated;
+  await loadChats(); renderTitle(); await refreshProjectView();
+}
+
 // ------------------------------------------------------------------ rendering
 function renderTitle() {
-  $("#chat-title").textContent = state.current ? state.current.title : "New chat";
-  document.title = (state.current ? state.current.title + " · " : "") + "Mini Claude";
+  const onProject = state.project && !state.current;
+  const project = onProject ? null : projectOf(state.current);
+  const title = onProject ? state.project.name : state.current ? state.current.title : "New chat";
+  $("#chat-title").textContent = title;
+  $("#crumb-project").hidden = $("#crumb-sep").hidden = !project;
+  if (project) $("#crumb-project").textContent = project.name;
+  document.title = (state.current || onProject ? title + " · " : "") + "Mini Claude";
 }
 
 function renderMessages() {
   renderTitle();
+  const onProject = !!(state.project && !state.current);
+  $("#project-view").hidden = !onProject;
+  $("#messages").hidden = onProject;
+  $("#input").placeholder = onProject ? "Start a chat in " + state.project.name + "…" : "Message Mini Claude…";
+  if (onProject) renderProject();
   const box = $("#messages");
   box.querySelectorAll(".msg, .notice").forEach((n) => n.remove());
   $("#empty").hidden = state.messages.length > 0 || !!state.streaming;
@@ -267,6 +609,7 @@ function messageNode(m, isLastAssistant) {
   body.innerHTML = markdown(m.content);
   highlight(body);
   wrap.appendChild(body);
+  if (m.sources && m.sources.length) wrap.appendChild(sourcesRow(m.sources));
   wrap.appendChild(metaRow(m, isLastAssistant));
   return wrap;
 }
@@ -326,7 +669,9 @@ async function send({ regenerate = false, text = null, attempt = 0, clientMsgId 
   if (!regenerate && !content) return;
   banner(null);
   if (!state.current) {
-    state.current = await json("/api/chats", { method: "POST", body: JSON.stringify({}) });
+    const projectId = state.project ? state.project.project_id : undefined;   // started from a project page
+    state.current = await json("/api/chats", { method: "POST", body: JSON.stringify({ project_id: projectId }) });
+    state.project = null;
     state.chats.unshift(state.current); renderChatList();
   }
   const chatId = state.current.chat_id;
@@ -367,6 +712,7 @@ async function send({ regenerate = false, text = null, attempt = 0, clientMsgId 
           if (ev.dropped > 0) notice(ev.dropped + " earlier message" + (ev.dropped > 1 ? "s are" : " is") + " not in the model's context window.");
           const um = state.messages.find((m) => m.message_id === "pending-" + id);
           if (um && ev.user_message_id) um.message_id = ev.user_message_id;
+          if (ev.sources && ev.sources.length) node.insertBefore(sourcesRow(ev.sources), node.querySelector(".meta-row"));
           refreshUsage();                                  // limits were just charged for this answer
         } else if (ev.type === "delta") {
           assistant.content += ev.text;
@@ -510,7 +856,9 @@ function renderUsage(u) {
     ctx.querySelector(".ctx-label").textContent = "Context " + fmtTokens(c.used) + " / " + fmtTokens(c.budget)
       + (c.dropped > 0 ? " · " + c.dropped + " older message" + (c.dropped > 1 ? "s" : "") + " trimmed" : "");
     ctx.title = "This chat uses " + c.total + " tokens. Each message can carry " + c.budget + " tokens of history ("
-      + c.ctx_per_slot + "-token window minus " + c.max_tokens + " reserved for the answer). Older messages are trimmed beyond that.";
+      + c.ctx_per_slot + "-token window minus " + c.max_tokens + " reserved for the answer). Older messages are trimmed beyond that."
+      + (c.instructions ? " Project instructions take " + c.instructions + " of them." : "")
+      + (c.knowledge_max ? " Passages from project files can add up to " + c.knowledge_max + " more per message." : "");
   }
 }
 
@@ -538,9 +886,9 @@ async function pollStatus() {
 function onSearch() {
   clearTimeout(state.searchTimer);
   const q = $("#search").value.trim();
-  if (!q) { renderChatList(); return; }
+  if (!q) { state.searchResults = null; renderChatList(); return; }
   state.searchTimer = setTimeout(async () => {
-    try { renderChatList((await json("/api/search?q=" + encodeURIComponent(q))).results); }
+    try { state.searchResults = (await json("/api/search?q=" + encodeURIComponent(q))).results; renderChatList(state.searchResults); }
     catch (e) { banner("Search failed: " + e.message, "error"); }
   }, 300);
 }
@@ -557,6 +905,13 @@ async function init() {
   $("#search").addEventListener("input", onSearch);
   $("#login-form").addEventListener("submit", submitLogin);
   $("#signup").addEventListener("click", signup);
+  $("#crumb-project").addEventListener("click", () => state.current && state.current.project_id && openProject(state.current.project_id));
+  $("#project-rename").addEventListener("click", () => state.project && renameProject(state.project));
+  $("#project-delete").addEventListener("click", () => state.project && deleteProject(state.project));
+  $("#project-instructions").addEventListener("input", renderInstructionCount);
+  $("#instr-save").addEventListener("click", saveInstructions);
+  $("#file-add").addEventListener("click", () => $("#file-input").click());
+  $("#file-input").addEventListener("change", (e) => uploadFiles([...e.target.files]));
   $("#toggle-sidebar").addEventListener("click", () => {
     const app = $("#app");
     app.classList.toggle(window.innerWidth <= 760 ? "sidebar-open" : "sidebar-collapsed");

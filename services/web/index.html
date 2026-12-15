@@ -20,7 +20,7 @@
         <button id="new-chat" class="btn btn-primary" type="button">+ New chat</button>
         <input id="search" class="search" type="search" placeholder="Search chats" aria-label="Search chats" hidden>
       </div>
-      <nav id="chat-list" class="chat-list" aria-label="Chats"></nav>
+      <nav id="chat-list" class="chat-list" aria-label="Projects and chats"></nav>
       <div class="sidebar-bottom">
         <section id="usage" class="usage" aria-label="Usage" hidden>
           <div class="usage-head"><span>Usage</span><span class="muted">per minute</span></div>
@@ -40,8 +40,54 @@
     <main class="main">
       <header class="topbar">
         <button id="toggle-sidebar" class="btn btn-ghost btn-icon" type="button" aria-label="Toggle sidebar">☰</button>
+        <button id="crumb-project" class="crumb" type="button" hidden></button>
+        <span id="crumb-sep" class="muted" hidden>/</span>
         <h1 id="chat-title" class="chat-title">New chat</h1>
       </header>
+
+      <section id="project-view" class="project-view" aria-label="Project" hidden>
+        <div class="project-inner">
+          <div class="project-head">
+            <h2 id="project-name"></h2>
+            <div class="project-actions">
+              <button id="project-rename" class="btn btn-ghost btn-small" type="button">Rename</button>
+              <button id="project-delete" class="btn btn-ghost btn-small danger" type="button">Delete</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <label for="project-instructions"><strong>Project instructions</strong></label>
+              <span id="instr-count" class="muted small"></span>
+            </div>
+            <p class="muted small">Added to the start of every chat in this project, for example
+              "You are a SQL tutor. Answer with short examples." They share the model's context
+              window with the conversation, so keep them short.</p>
+            <textarea id="project-instructions" rows="5" placeholder="How should the model behave in this project?"></textarea>
+            <div class="card-actions">
+              <span id="instr-status" class="small muted"></span>
+              <button id="instr-save" class="btn btn-small" type="button" disabled>Save instructions</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <strong>Project files</strong>
+              <span id="files-usage" class="muted small"></span>
+            </div>
+            <p class="muted small">Text files (notes, docs, CSV, code). For each message, a keyword search picks
+              the few passages that match the question and adds them to the prompt; the answer lists them as sources.
+              It finds words, not meanings.</p>
+            <div id="file-list" class="file-list"></div>
+            <div class="card-actions">
+              <span id="files-status" class="small muted"></span>
+              <input id="file-input" type="file" multiple hidden
+                     accept=".txt,.md,.markdown,.csv,.tsv,.json,.yaml,.yml,.xml,.html,.htm,.log,.sql,.py,.js,.ts,.java,.c,.cpp,.h,.go,.rs,.rb,.sh,.ini,.toml,.cfg,text/*">
+              <button id="file-add" class="btn btn-small" type="button">Add files</button>
+            </div>
+          </div>
+          <div class="chat-section">Chats in this project</div>
+          <div id="project-chats" class="project-chats"></div>
+        </div>
+      </section>
 
       <section id="messages" class="messages" aria-live="polite">
         <div id="empty" class="empty">
@@ -75,6 +121,19 @@
       </form>
     </main>
   </div>
+
+  <dialog id="modal" class="modal" aria-labelledby="modal-title">
+    <form id="modal-form" novalidate>
+      <h2 id="modal-title"></h2>
+      <p id="modal-message" class="modal-message"></p>
+      <div id="modal-fields" class="modal-fields"></div>
+      <p id="modal-error" class="error small" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button id="modal-cancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="modal-ok" class="btn btn-primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="login" class="login">
     <form id="login-form" method="dialog">

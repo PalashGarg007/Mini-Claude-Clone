@@ -82,6 +82,16 @@ def context_usage(system_tokens: int, history: List[dict], max_tokens: int, ctx_
             "max_tokens": max_tokens, "dropped": plan.dropped}
 
 
+PROJECT_HEADER = ("\n\nProject instructions. The user wrote these for every chat in this project; "
+                  "follow them unless they conflict with the rules above:\n")
+
+
+def project_block(instructions: str) -> str:
+    """What a project adds to the system prompt (its tokens are counted once, when saved)."""
+    instructions = (instructions or "").strip()
+    return PROJECT_HEADER + instructions if instructions else ""
+
+
 def clamp_max_tokens(requested, default: int, cap: int) -> int:
     if not requested:
         return default

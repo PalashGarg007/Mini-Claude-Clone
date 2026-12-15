@@ -74,6 +74,9 @@ logs:  ## follow gateway + worker + llama logs
 ps:
 	$(COMPOSE) $(PROFILES) ps
 
+reindex:  ## put chats written while search was off into OpenSearch (after `make up-all`)
+	$(COMPOSE) exec -T worker python3 reindex.py
+
 apikey:  ## print the local /v1/chat API key
 	@echo $(KEY)
 
@@ -138,6 +141,6 @@ break-J:  ## memory pressure: Q8_0-sized settings under a tight memory limit
 break-K:  ## cold-cache stampede after a llama restart
 	$(PY) scripts/break_local.py stampede
 
-.PHONY: help env venv download-model up up-all up-open up-aws-sim wait down logs ps apikey token oauth-token \
+.PHONY: help env venv download-model up up-all up-open up-aws-sim wait down logs ps reindex apikey token oauth-token \
         test capacity loadtest bench \
         break-A break-B break-C break-D break-H break-I break-J break-K

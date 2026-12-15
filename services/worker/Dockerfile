@@ -6,5 +6,5 @@ WORKDIR /app
 COPY worker/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY common/claude_common ./claude_common
-COPY worker/worker.py .
+COPY worker/worker.py worker/reindex.py ./
 CMD ["python3", "-u", "worker.py"]

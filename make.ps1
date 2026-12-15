@@ -179,6 +179,7 @@ function T-help {
         @('down',           'stop everything (data is in-memory and goes away)'),
         @('logs',           'follow gateway + worker + llama logs'),
         @('ps',             'list containers'),
+        @('reindex',        'put chats written while search was off into OpenSearch (after up-all)'),
         @('apikey',         'print the local /v1/chat API key'),
         @('oauth-token',    'print an OAuth2 client-credentials token for /v1/chat'),
         @('token',          'print a dev JWT for user "dev" (for calls to /api)'),
@@ -261,6 +262,7 @@ function T-wait     { Wait-Ready }
 function T-down     { Compose ($Profiles + @('down', '--remove-orphans')) }
 function T-logs     { Compose @('logs', '-f', '--tail=50', 'gateway', 'worker', 'llama') }
 function T-ps       { Compose ($Profiles + @('ps')) }
+function T-reindex  { Compose @('exec', '-T', 'worker', 'python3', 'reindex.py') }
 
 function T-up-all {
     With-Env @{ SEARCH_URL = 'http://opensearch:9200' } { Compose ($Profiles + @('up', '-d', '--build')) }

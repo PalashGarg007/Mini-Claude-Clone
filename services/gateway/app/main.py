@@ -22,7 +22,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from claude_common.config import Settings
 
-from . import routes_chat, routes_internal, routes_v1
+from . import routes_chat, routes_internal, routes_knowledge, routes_projects, routes_v1
 from .state import build_state, log
 
 # Only the browser's paths come through CloudFront; the TAs load-test the ALB directly
@@ -103,4 +103,6 @@ async def metrics():
 
 app.include_router(routes_v1.router)
 app.include_router(routes_chat.router)
+app.include_router(routes_projects.router)
+app.include_router(routes_knowledge.router)
 app.include_router(routes_internal.router)

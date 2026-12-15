@@ -9,7 +9,8 @@ Two loops in one process:
                made visible again in 15 s; with capacity checked first this is rare, so
                busy hours do not push good jobs into the DLQ.
   events loop  message.completed -> index into OpenSearch; chat.deleted -> delete the chat
-               partition and its documents. No model needed.
+               partition and its documents; project.deleted -> delete each of the
+               project's chats the same way, then its files and chunks. No model needed.
 
 Ordering safety (SQS is at-least-once and unordered):
   * the title write is conditional on attribute_exists AND title_source = auto: a late
@@ -39,6 +40,12 @@ TITLE_PROMPT = ("Write a short title (3 to 6 words) for a chat that starts with 
 
 def log(**fields):
     _log(component="worker", **fields)
+
+
+def search_doc(sub: str, chat: dict, m: dict) -> dict:
+    """The OpenSearch document for one message (the worker and reindex.py use the same one)."""
+    return {"sub": sub, "chat_id": chat["chat_id"], "role": m["role"], "text": m["content"],
+            "title": chat["title"], "created": m.get("created")}
 
 
 class Busy(Exception):
@@ -114,22 +121,33 @@ class Worker:
             wanted = set(ev.get("message_ids") or [])
             for m in await self.store.list_messages(ev["chat_id"]):
                 if m["message_id"] in wanted and m["content"]:
-                    await self.search.index_message(m["message_id"], {
-                        "sub": ev["sub"], "chat_id": ev["chat_id"], "role": m["role"], "text": m["content"],
-                        "title": chat["title"], "created": m.get("created")})
+                    await self.search.index_message(m["message_id"], search_doc(ev["sub"], chat, m))
                     self.processed["indexed"] += 1
             return "indexed"
         if kind == "chat.deleted":
             if await self.store.get_chat(ev["sub"], ev["chat_id"]):
                 return "skipped"                      # re-created with the same id: impossible with ULIDs, but safe
-            n = await self.store.delete_chat_items(ev["chat_id"])
-            if self.search.enabled:
-                await self.search.delete_chat(ev["sub"], ev["chat_id"])
-            self.processed["deleted"] += n
+            await self._purge_chat(ev["sub"], ev["chat_id"])
+            return "deleted"
+        if kind == "project.deleted":
+            if await self.store.get_project(ev["sub"], ev["project_id"]):
+                return "skipped"
+            # meta first (the chat leaves the sidebar), then its messages and documents. A
+            # redelivery after a crash half-way finds the remaining chats in GSI2 and goes on.
+            for chat_id in await self.store.all_project_chat_ids(ev["project_id"]):
+                await self.store.delete_chat(ev["sub"], chat_id)
+                await self._purge_chat(ev["sub"], chat_id)
+            self.processed["deleted"] += await self.store.delete_partition("PROJECT#" + ev["project_id"])  # files
             return "deleted"
         if kind == "chat.created":                    # misrouted: handle anyway
             return await self.handle_title(ev)
         return "ignored"
+
+    async def _purge_chat(self, sub: str, chat_id: str) -> None:
+        n = await self.store.delete_chat_items(chat_id)
+        if self.search.enabled:
+            await self.search.delete_chat(sub, chat_id)
+        self.processed["deleted"] += n
 
     # ------------------------------------------------------------------ SQS plumbing
     async def _receive(self, url: str, wait_s: int, max_n: int):

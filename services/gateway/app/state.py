@@ -12,6 +12,7 @@ from claude_common.admission import Admission
 from claude_common.auth import Authenticator, AuthError, ip_allowed, parse_api_keys, principal_for_key
 from claude_common.config import Settings, methods, running_in_ecs
 from claude_common.events import EventPublisher, make_sqs, resolve_queue_url
+from claude_common.knowledge import IndexCache
 from claude_common.llm_client import LlmClient, SimFaults
 from claude_common.safety import make_safety_filter
 from claude_common.search import SearchClient
@@ -51,6 +52,8 @@ class State:
         self.oauth_client_ids = set(self.oauth_clients) | methods(settings.oauth_client_ids)
         self.emf = M.Emf(settings.emit_emf, settings.metric_namespace)
         self.active: Dict[str, asyncio.Queue] = {}    # chat_id -> control queue (Stop button)
+        self.knowledge = IndexCache(8)                # project_id -> BM25 index of its files
+        self._knowledge_header_tokens: Optional[int] = None
         self._system_tokens: Optional[int] = None
 
     @property
@@ -96,7 +99,11 @@ def check_limits(s: Settings) -> None:
                 "LIMIT_V1_ITPM": s.v1_itpm, "LIMIT_V1_OTPM": s.v1_otpm, "MAX_CONCURRENT_PER_USER": s.max_concurrent_per_user,
                 "DEFAULT_MAX_TOKENS": s.default_max_tokens, "MAX_TOKENS_CAP": s.max_tokens_cap,
                 "MAX_QUEUE": s.max_queue, "QUEUE_TIMEOUT_S": s.queue_timeout_s, "V1_QUEUE_TIMEOUT_S": s.v1_queue_timeout_s,
-                "LONG_PROMPT_TOKENS": s.long_prompt_tokens, "LONG_PROMPT_LANES": s.long_prompt_lanes}
+                "LONG_PROMPT_TOKENS": s.long_prompt_tokens, "LONG_PROMPT_LANES": s.long_prompt_lanes,
+                "PROJECT_INSTRUCTIONS_MAX_TOKENS": s.project_instructions_max_tokens, "MAX_PROJECTS": s.max_projects,
+                "KNOWLEDGE_MAX_FILE_KB": s.knowledge_max_file_kb, "KNOWLEDGE_MAX_PROJECT_KB": s.knowledge_max_project_kb,
+                "KNOWLEDGE_MAX_FILES": s.knowledge_max_files, "KNOWLEDGE_MAX_TOKENS": s.knowledge_max_tokens,
+                "KNOWLEDGE_TOP_K": s.knowledge_top_k}
     bad = [name for name, value in positive.items() if value <= 0]
     if bad:
         raise RuntimeError("these settings must be greater than 0: " + ", ".join(bad))
@@ -105,6 +112,14 @@ def check_limits(s: Settings) -> None:
     if s.max_tokens_cap >= s.ctx_per_slot:
         raise RuntimeError("MAX_TOKENS_CAP ({}) leaves no room for the prompt in a {}-token slot".format(
             s.max_tokens_cap, s.ctx_per_slot))
+    if s.project_instructions_max_tokens + s.knowledge_max_tokens + s.default_max_tokens + 256 >= s.ctx_per_slot:
+        raise RuntimeError("PROJECT_INSTRUCTIONS_MAX_TOKENS ({}) + KNOWLEDGE_MAX_TOKENS ({}) + DEFAULT_MAX_TOKENS ({}) "
+                           "leave no room for the chat in a {}-token slot".format(
+                               s.project_instructions_max_tokens, s.knowledge_max_tokens, s.default_max_tokens,
+                               s.ctx_per_slot))
+    if s.knowledge_max_file_kb > s.knowledge_max_project_kb:
+        raise RuntimeError("KNOWLEDGE_MAX_FILE_KB ({}) is above KNOWLEDGE_MAX_PROJECT_KB ({})".format(
+            s.knowledge_max_file_kb, s.knowledge_max_project_kb))
     if s.limits_enabled and s.otpm < s.default_max_tokens:
         raise RuntimeError("LIMIT_OTPM ({}) is below DEFAULT_MAX_TOKENS ({}): no answer could ever start".format(
             s.otpm, s.default_max_tokens))
