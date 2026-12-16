@@ -37,10 +37,19 @@ class ContextPlan:
     budget: int
 
 
-def plan_context(system_prompt: str, system_tokens: int, history: List[dict], new_message: dict,
-                 new_tokens: int, max_tokens: int, ctx_per_slot: int, margin: int = DEFAULT_MARGIN) -> ContextPlan:
-    """history: oldest-first dicts with role, content, tokens. Returns what to send."""
+def history_budget(ctx_per_slot: int, max_tokens: int, prompt_cap: int = 0, margin: int = DEFAULT_MARGIN) -> int:
+    """Prompt tokens one request may carry: the slot minus the answer and a margin, optionally
+    capped. The cap exists for slow prefill (AWS Graviton3 reads ~80 tok/s, so 3,456 uncached
+    tokens are ~45 s before the first token); the summarizer covers what falls out."""
     budget = ctx_per_slot - max_tokens - margin
+    return min(budget, prompt_cap) if prompt_cap and prompt_cap > 0 else budget
+
+
+def plan_context(system_prompt: str, system_tokens: int, history: List[dict], new_message: dict,
+                 new_tokens: int, max_tokens: int, ctx_per_slot: int, margin: int = DEFAULT_MARGIN,
+                 prompt_cap: int = 0) -> ContextPlan:
+    """history: oldest-first dicts with role, content, tokens. Returns what to send."""
+    budget = history_budget(ctx_per_slot, max_tokens, prompt_cap, margin)
     fixed = system_tokens + TEMPLATE_OVERHEAD + GENERATION_PROMPT
     need_new = new_tokens + TEMPLATE_OVERHEAD
     if fixed + need_new > budget:
@@ -67,17 +76,17 @@ def plan_context(system_prompt: str, system_tokens: int, history: List[dict], ne
 
 
 def context_usage(system_tokens: int, history: List[dict], max_tokens: int, ctx_per_slot: int,
-                  margin: int = DEFAULT_MARGIN, older: bool = False) -> dict:
+                  margin: int = DEFAULT_MARGIN, older: bool = False, prompt_cap: int = 0) -> dict:
     """How full a chat's context window is, for the UI meter. Same arithmetic as
     plan_context, for the next (still empty) user message:
       used     tokens the next prompt would carry (system + the history that still fits)
       total    tokens of the whole conversation (more than `budget` = older turns dropped)
       budget   prompt budget = ctx_per_slot - max_tokens - margin"""
-    budget = ctx_per_slot - max_tokens - margin
+    budget = history_budget(ctx_per_slot, max_tokens, prompt_cap, margin)
     fixed = system_tokens + TEMPLATE_OVERHEAD + GENERATION_PROMPT + TEMPLATE_OVERHEAD
     total = fixed + sum(int(m.get("tokens") or 0) + TEMPLATE_OVERHEAD for m in history)
     plan = plan_context("", system_tokens, history, {"role": "user", "content": ""}, 0, max_tokens,
-                        ctx_per_slot, margin)
+                        ctx_per_slot, margin, prompt_cap)
     # older: the chat has earlier messages than the ones read (only the newest window is read)
     return {"used": plan.prompt_tokens, "total": total, "budget": budget, "ctx_per_slot": ctx_per_slot,
             "max_tokens": max_tokens, "dropped": plan.dropped, "older": older}

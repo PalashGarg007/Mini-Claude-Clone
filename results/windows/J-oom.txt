@@ -1,0 +1,6 @@
+J. memory pressure: same 2B model, two configurations, each under a 3g memory limit
+
+  risky    (weights copied to RAM, f16 KV, ctx 131072 = 8 x 16384, cache-ram 8192)
+     -> healthy: model loaded in 12.0s | peak cgroup memory 3029 MiB of 3g
+  defended (mmap, q8_0 KV, ctx 16384 = 4 x 4096, cache-ram 1024)
+     -> healthy: model loaded in 3.1s | peak cgroup memory 789 MiB of 3g

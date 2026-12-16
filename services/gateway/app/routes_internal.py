@@ -190,5 +190,4 @@ async def debug_config(request: Request):
             "v1_auth": sorted(st.v1_methods), "json_heartbeat_s": s.json_heartbeat_s,
             "sim": st.llm.sim.public(),
             "limits": {"rpm": s.rpm, "itpm": s.itpm, "otpm": s.otpm, "v1_rpm": s.v1_rpm, "v1_otpm": s.v1_otpm},
-            "admission": {"in_use": st.admission.in_use, "queued_user": st.admission.queued_user,
-                          "ewma_service_s": round(st.admission.ewma_s, 2)}}
+            "admission": st.admission.snapshot(), "llama_stalled": st.llama_stalled}

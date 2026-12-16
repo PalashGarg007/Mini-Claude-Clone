@@ -18,7 +18,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 DEFAULTS = dict(prefill_s=0.0, token_s=0.0, tokens=["Hello", " there", "!"], drop_after=None, health_status=200,
-                overflow_once=False, deferred=0, cached_tokens=0)
+                overflow_once=False, deferred=0, cached_tokens=0, tokens_predicted=None)
 FAKE = dict(DEFAULTS)
 OBS = dict(inflight=0, max_inflight=0, completed=0, cancelled=0, requests=[])
 _lock = threading.Lock()
@@ -52,8 +52,10 @@ async def tokenize(request: Request):
 
 @app.get("/metrics")
 async def metrics():
-    return PlainTextResponse("llamacpp:requests_processing {}\nllamacpp:requests_deferred {}\n".format(
-        OBS["inflight"], FAKE["deferred"]))
+    text = "llamacpp:requests_processing {}\nllamacpp:requests_deferred {}\n".format(OBS["inflight"], FAKE["deferred"])
+    if FAKE["tokens_predicted"] is not None:          # a counter that does not move = a stalled llama
+        text += "llamacpp:tokens_predicted_total {}\n".format(FAKE["tokens_predicted"])
+    return PlainTextResponse(text)
 
 
 @app.get("/slots")

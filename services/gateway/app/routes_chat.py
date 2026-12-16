@@ -34,8 +34,8 @@ from claude_common.llm_client import LlmError
 from claude_common.ratelimit import per_minute
 
 from .core import HEARTBEAT, GenRequest, Stats, Stopped, generate, with_heartbeat
-from .guards import (check_quota, quota_view, record, refund_cached_input, refund_output, rejected, take_limits,
-                     too_many)
+from .guards import (BROWNOUT_STEPS, brownout_level, check_quota, quota_view, record, refund_cached_input,
+                     refund_output, rejected, take_limits, too_many)
 from .routes_knowledge import retrieve
 from .routes_projects import own_project, system_for
 from .state import current_user, get_state, log
@@ -112,7 +112,8 @@ async def usage(request: Request, chat_id: Optional[str] = None, user=Depends(cu
         chat = await _own_chat(st, user, chat_id)
         history, older = await st.store.recent_messages(chat_id, s.ctx_per_slot)
         _, system_tokens, project = await system_for(st, user["sub"], chat)
-        out["context"] = context_usage(system_tokens, history, s.default_max_tokens, s.ctx_per_slot, older=older)
+        out["context"] = context_usage(system_tokens, history, s.default_max_tokens, s.ctx_per_slot, older=older,
+                                       prompt_cap=s.chat_prompt_max_tokens)
         out["context"]["instructions"] = project["instructions_tokens"] if project else 0
         # excerpts from project files vary per message; this is the most they can take
         out["context"]["knowledge_max"] = s.knowledge_max_tokens if project and project["knowledge_files"] else 0
@@ -251,14 +252,18 @@ async def send_message(chat_id: str, body: SendBody, request: Request, user=Depe
             new_tokens = await st.llm.tokenize(body.content)
 
         max_tokens = clamp_max_tokens(body.max_tokens, st.s.default_max_tokens, st.s.max_tokens_cap)
-        brownout = st.switches["brownout"]
-        if brownout:                         # overloaded: shorter answers, no passages -> more answers per slot
+        level = brownout_level(st)               # B2: degrade before refusing, as the queue fills
+        M.BROWNOUT_LEVEL.set(level)
+        if level >= 4:
             max_tokens = min(max_tokens, st.s.brownout_max_tokens)
         system_prompt, system_tokens, project = await system_for(st, sub, chat)   # + project instructions
         # project files: the best excerpts go in front of the question (this turn only; the
         # saved message keeps the user's own text). If they cannot fit, send without them.
-        block, used_sources = ("", []) if brownout else await retrieve(st, project, user_msg["content"])
+        block, used_sources = ("", []) if level >= 2 else await retrieve(st, project, user_msg["content"])
         block_tokens = await st.llm.tokenize(block) if block else 0
+        prompt_cap = st.s.chat_prompt_max_tokens
+        if level >= 3:
+            prompt_cap = min(prompt_cap or st.s.brownout_prompt_tokens, st.s.brownout_prompt_tokens)
 
         def make_plan(sp, stoks):
             nonlocal used_sources
@@ -266,10 +271,11 @@ async def send_message(chat_id: str, body: SendBody, request: Request, user=Depe
                 asked = {"role": "user", "content": block + user_msg["content"]}
                 try:
                     return plan_context(sp, stoks, history, asked, new_tokens + block_tokens, max_tokens,
-                                        st.s.ctx_per_slot)
+                                        st.s.ctx_per_slot, prompt_cap=prompt_cap)
                 except PromptTooLarge:
                     used_sources = []
-            return plan_context(sp, stoks, history, user_msg, new_tokens, max_tokens, st.s.ctx_per_slot)
+            return plan_context(sp, stoks, history, user_msg, new_tokens, max_tokens, st.s.ctx_per_slot,
+                                prompt_cap=prompt_cap)
 
         plan = make_plan(system_prompt, system_tokens)
         used_summary = False
@@ -286,6 +292,8 @@ async def send_message(chat_id: str, body: SendBody, request: Request, user=Depe
         reason = st.safety.check_input([user_msg])
         if reason:
             raise HTTPException(status_code=400, detail={"error": "blocked", "reason": reason})
+        # deadline admission: if it would only wait and then time out, refuse now (429 wait_too_long)
+        st.admission.check(USER, st.admission.estimate(plan.prompt_tokens, max_tokens), st.s.queue_timeout_s)
 
         lease = await st.store.acquire_lease(sub, holder, st.s.lease_ttl_s, st.s.max_concurrent_per_user)
         if not lease:
@@ -310,8 +318,11 @@ async def send_message(chat_id: str, body: SendBody, request: Request, user=Depe
     gr = GenRequest(route="chat", principal=sub, messages=plan.messages, max_tokens=max_tokens,
                     prompt_tokens=plan.prompt_tokens, priority=USER, queue_timeout=st.s.queue_timeout_s)
     first_exchange = not history and not older and not body.regenerate and chat.get("title_source") == "auto"
+    if level >= 2:
+        log(event="brownout", level=level, step=BROWNOUT_STEPS[level], chat_id=chat_id)
+        st.emf.emit(BrownoutLevel=level)
     run = _start_run(st, sub, chat_id, body, gr, plan, user_msg, holder, first_exchange, used_sources, older,
-                     used_summary)
+                     used_summary, level)
     return StreamingResponse(_subscribe(st, run), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
@@ -400,18 +411,18 @@ async def _subscribe(st, run: AnswerRun, after: Optional[int] = None):
 
 
 def _start_run(st, sub, chat_id, body, gr: GenRequest, plan, user_msg, holder, first_exchange,
-               used_sources=None, older=False, used_summary=False) -> AnswerRun:
+               used_sources=None, older=False, used_summary=False, brownout=0) -> AnswerRun:
     run = AnswerRun(chat_id, body.client_msg_id, st.s.stream_resume_grace_s)
     control: asyncio.Queue = asyncio.Queue()
     st.active[chat_id] = control
     st.runs[chat_id] = run
     run.task = asyncio.create_task(_produce(st, run, control, sub, chat_id, body, gr, plan, user_msg, holder,
-                                            first_exchange, used_sources, older, used_summary))
+                                            first_exchange, used_sources, older, used_summary, brownout))
     return run
 
 
 async def _produce(st, run: AnswerRun, control, sub, chat_id, body, gr: GenRequest, plan, user_msg, holder,
-                   first_exchange, used_sources, older, used_summary=False):
+                   first_exchange, used_sources, older, used_summary=False, brownout=0):
     trimmed = bool(plan.dropped or older)
     assistant_id = ulid()
     stats = Stats()
@@ -426,7 +437,7 @@ async def _produce(st, run: AnswerRun, control, sub, chat_id, body, gr: GenReque
     renewer = asyncio.create_task(renew())
     run.emit({"type": "meta", "user_message_id": user_msg.get("message_id"), "assistant_message_id": assistant_id,
               "dropped": plan.dropped, "older": older, "prompt_tokens": plan.prompt_tokens, "budget": plan.budget,
-              "sources": used_sources or [], "summary": used_summary})
+              "sources": used_sources or [], "summary": used_summary, "brownout": brownout})
     try:
         for attempt in (1, 2):   # attempt 2 only if llama says the context is exceeded before any text
             try:

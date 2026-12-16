@@ -180,6 +180,12 @@ aws-loadtest:  ## course containment + collapse on AWS: CONTAINMENT=duration:arr
 aws-ttft-ramp:  ## streaming TTFT at 1/2/4/8/16 users on AWS (results/aws/ttft-*)
 	TARGET=$(AWS_GW) RESULTS_DIR=$(AWS_RESULTS) scripts/ttft_ramp.sh
 
+aws-measure:  ## the whole measurement round on a quiet deployed stack (ARGS=--quick skips smoke + load tests)
+	$(PY) scripts/aws_measure.py $(ARGS)
+
+aws-recommend:  ## suggested limits + TA numbers from the latest aws-measure (ARGS=--apply edits AWS_TUNED)
+	$(PY) scripts/aws_recommend.py $(ARGS)
+
 aws-logs:  ## the last 10 minutes of the gateway / llama / worker logs from CloudWatch (SERVICE=gateway|llama|worker)
 	@grp=$$(aws logs describe-log-groups --query "logGroups[?contains(logGroupName,'Week12ClaudeCloneStack')].logGroupName" --output text | tr '\t' '\n' | grep -i "$(or $(SERVICE),gateway)" | head -1); \
 	aws logs tail "$$grp" --since 10m --format short | tail -$(or $(LINES),40)
@@ -252,6 +258,6 @@ break-J:  ## memory pressure: Q8_0-sized settings under a tight memory limit
 break-K:  ## cold-cache stampede after a llama restart
 	$(PY) scripts/break_local.py stampede
 
-.PHONY: help env venv download-model up up-all up-open up-aws-sim wait down logs ps reindex switch aws-switch download-small-model up-small cdk-synth preflight smoke-local aws-preflight aws-bucket seed seed-small aws-deploy aws-smoke aws-capacity aws-loadtest aws-ttft-ramp aws-logs aws-sleep aws-wake aws-redrive aws-destroy apikey token oauth-token \
+.PHONY: help env venv download-model up up-all up-open up-aws-sim wait down logs ps reindex switch aws-switch download-small-model up-small cdk-synth preflight smoke-local aws-preflight aws-bucket seed seed-small aws-deploy aws-smoke aws-capacity aws-loadtest aws-ttft-ramp aws-measure aws-recommend aws-logs aws-sleep aws-wake aws-redrive aws-destroy apikey token oauth-token \
         test capacity loadtest bench \
         break-A break-B break-C break-D break-H break-I break-J break-K

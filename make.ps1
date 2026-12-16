@@ -14,8 +14,8 @@
     powershell -ExecutionPolicy Bypass -File .\make.ps1 <target>
   or once:  Set-ExecutionPolicy -Scope CurrentUser RemoteSigned ; Unblock-File .\make.ps1
 
-  Not ported: `bench` (needs llama-bench installed on the host) and
-  scripts/run_evidence.sh (bash; needs the W12 baseline gateway). Use WSL for those.
+  Not ported: `bench` (needs llama-bench installed on the host). Use WSL for it.
+  scripts/run_evidence.sh is ported as scripts\run_evidence.ps1 (needs the W12 baseline gateway).
 #>
 [CmdletBinding()]
 param(

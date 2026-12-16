@@ -19,6 +19,7 @@ What changed versus the W12 base (each one a course Break scenario):
     a slot (Break C's "the work isn't cancelled").
   * Long prompts take the long-prompt lane (Break B); no secret in the prompt (Break D).
 """
+import hmac
 import json
 import time
 from typing import List
@@ -85,6 +86,12 @@ async def get_job(job_id: str, request: Request, principal: str = Depends(v1_pri
     return JSONResponse(job, headers=headers)
 
 
+def via_cloudfront(st, request: Request) -> bool:
+    """The request came through our CloudFront distribution: it carries the origin-verify secret."""
+    secret = st.s.origin_verify
+    return bool(secret) and hmac.compare_digest(request.headers.get("x-origin-verify", ""), secret)
+
+
 def _sse(obj: dict) -> str:
     return "data: {}\n\n".format(json.dumps(obj))
 
@@ -116,12 +123,16 @@ async def v1_chat(req: ChatRequest, request: Request, principal: str = Depends(v
     msgs, max_tokens, prompt_tokens = checked
 
     await take_limits(st, principal, prompt_tokens, max_tokens, v1=True)
+    queue_timeout = st.s.v1_queue_timeout_s
+    if via_cloudfront(st, request):         # CloudFront's 60 s origin timeout must not beat our 429
+        queue_timeout = min(queue_timeout, st.s.cloudfront_queue_timeout_s)
     gr = GenRequest(route="v1", principal=principal, max_tokens=max_tokens, prompt_tokens=prompt_tokens,
                     messages=[{"role": "system", "content": st.system_prompt}] + msgs,
-                    priority=USER, queue_timeout=st.s.v1_queue_timeout_s)
+                    priority=USER, queue_timeout=queue_timeout)
     try:  # wait for a slot BEFORE committing to 200, so overload is a real 429
         ticket = await st.admission.acquire(USER, long=prompt_tokens >= st.s.long_prompt_tokens,
-                                            timeout=st.s.v1_queue_timeout_s)
+                                            timeout=queue_timeout,
+                                            est_s=st.admission.estimate(prompt_tokens, max_tokens))
     except Rejected as exc:
         await refund_output(st, principal, max_tokens, 0, v1=True)
         raise rejected(exc)

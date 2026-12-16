@@ -25,6 +25,28 @@ QUEUE = "claude-clone-test-events"
 TITLE_QUEUE = "claude-clone-test-titles"
 API_KEY = "test-key-123"
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _dotenv_keys():
+    """Names set in .env / .env.example. make test (make.ps1 and the Makefile) loads .env into
+    the environment, so without this a developer's INTERNAL_TOKEN, limits, V1_AUTH, ... would leak
+    into the test gateways and override the code defaults the tests are written against."""
+    keys = set()
+    for name in (".env.example", ".env"):
+        try:
+            with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        keys.add(line.split("=", 1)[0].strip())
+        except OSError:
+            pass
+    return keys
+
+
+DOTENV_KEYS = _dotenv_keys()
+
 
 def free_port() -> int:
     with socket.socket() as s:
@@ -59,6 +81,8 @@ class ServerThread:
 
 @pytest.fixture(autouse=True)
 def aws_env(monkeypatch):
+    for k in DOTENV_KEYS:   # tests run against code defaults, never the developer's .env
+        monkeypatch.delenv(k, raising=False)
     for k, v in {"AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_DEFAULT_REGION": "us-east-1",
                  "AWS_REGION": "us-east-1"}.items():
         monkeypatch.setenv(k, v)

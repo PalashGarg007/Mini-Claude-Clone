@@ -35,6 +35,7 @@ import time
 import httpx
 
 from claude_common.config import Settings
+from claude_common.context import history_budget
 from claude_common.events import log as _log
 from claude_common.events import TITLE_EVENTS, make_sqs, resolve_queue_url
 from claude_common.search import SearchClient
@@ -184,7 +185,9 @@ class Worker:
         s, sub, chat_id = self.s, ev["sub"], ev["chat_id"]
         if not s.summaries_enabled or not await self.store.get_chat(sub, chat_id):
             return "skipped"
-        window, older = await self.store.recent_messages(chat_id, s.ctx_per_slot - s.default_max_tokens - 400)
+        # same window as the gateway (incl. CHAT_PROMPT_MAX_TOKENS), less ~270 for the system prompt
+        window, older = await self.store.recent_messages(
+            chat_id, history_budget(s.ctx_per_slot, s.default_max_tokens, s.chat_prompt_max_tokens) - 270)
         if not older or not window:
             return "skipped"                                   # everything still fits
         prev = await self.store.get_summary(sub, chat_id)
@@ -320,7 +323,8 @@ class Worker:
                 receive_count=msg.get("Attributes", {}).get("ApproximateReceiveCount"))
         finally:
             keeper.cancel()
-        log(event="processed", type=ev.get("type"), chat_id=ev.get("chat_id"), outcome=outcome)
+        log(event="processed", type=ev.get("type"), chat_id=ev.get("chat_id"), outcome=outcome,
+            request_id=ev.get("request_id"))
         return outcome
 
     async def titles_once(self, wait_s: int = 5) -> int:

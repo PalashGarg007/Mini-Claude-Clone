@@ -173,6 +173,8 @@ curl -s localhost:8000/v1/chat -H "x-api-key: $(make -s apikey)" -H 'Content-Typ
 - **Long-prompt lane:** prompts over 1,500 real tokens also need the single lane permit, so at most one expensive prefill shares the CPU. Short requests queued behind a blocked long one still go first (Break B). Together with `--batch-size 256` this bounds how long a long prompt can delay everyone else.
 - **Global guard:** refuse if llama-server itself reports deferred requests, which catches a second gateway task during a rolling deploy.
 - **Timeouts:** connect 2 s, queue 20 s (`/v1/chat` 10 s), first token 120 s (CPU prefill of a 4k prompt), inter-token 60 s.
+- **Cost model (plan B1):** admission learns prefill speed (uncached prompt tokens ÷ (first token − queue wait)), decode speed, answer length and the prompt-cache hit ratio from finished requests (small samples ignored, values bounded). A request's estimated cost is uncached prompt ÷ prefill speed + expected answer ÷ decode speed; the expected wait for a newcomer is the remaining cost of everything running and queued ahead ÷ slots. Retry-After uses it, and **deadline admission** refuses at once (429 `wait_too_long`) a request whose expected wait exceeds its own queue timeout (`ADMISSION_DEADLINE`). `MAX_QUEUE` stays as the hard cap. `/debug/config` shows the learned model.
+- **Brownout ladder (plan B2, chat UI only):** level 1 when every slot is busy (background waits), 2 at a quarter-full queue (no file passages), 3 at half (prompt capped at `BROWNOUT_PROMPT_TOKENS`, 1,500), 4 at three quarters or with the `brownout` switch (answers capped at 256 tokens); then the full queue returns 429. The SSE `meta` event carries the level and the UI explains the lighter answer.
 - Trade-off: the semaphore lives in one process, so the gateway runs **one task**. Scaling the gateway out would need a shared counter. The llama-side guard is the backstop.
 
 ### Streaming, Stop, and proxies
@@ -267,6 +269,11 @@ Why these keys:
 - **Gateway:** on SIGTERM (chained onto uvicorn's handler) it sets `draining`: `/health` and `/ready` return 503, and requests that start work (`/v1/chat`, chat sends, file uploads, `/internal/complete`) get 503 + Retry-After 2, which the UI and the worker retry. Streams already running finish (uvicorn graceful 100 s, ECS stop timeout 120 s). The ALB's deregistration delay is 180 s, longer than the longest answer.
 - **llama-server:** the entrypoint runs it in the background and traps SIGTERM: it polls `/slots` until no slot is busy (at most `LLAMA_DRAIN_S`, 100 s), then stops it. On AWS the service deploys 100/200, so the new task has loaded the model before the old one drains. Locally: `docker compose stop llama` 0.6 s into an answer, and the answer still completed (13 s drain).
 
+### Observability (plan B3)
+- **Request ids:** `x-request-id` (the client's, if sane, else a new ULID) in every gateway log line, the response header, every published event and the worker's logs.
+- **EMF:** `TTFTms`, `QueueWaitMs`, **`PrefillMs`**, **`PrefillTokensPerSecond`**, `PromptTokens` + `CachedPromptTokens` (the dashboard shows the cache hit %), `Rejections` (429s per 10 s), `BrownoutLevel`, **`LlamaStalled`** (slots busy but llama's `tokens_predicted_total` still for `STALL_S`, 120 s: a hang `/health` does not show).
+- **Alarms:** time to first token p95 > 45 s for 3 minutes, > 30 rejections per 5 minutes twice, a stalled llama, plus the earlier DLQ / 5xx / no-healthy-gateway alarms. All EMF metrics carry the `Service=gateway` dimension, and the dashboard now reads them with it (it did not before, so those graphs would have stayed empty).
+
 ### Runtime switches (operations)
 One DynamoDB item, read by the gateway every `SWITCHES_POLL_S` (10 s); if DynamoDB is unreachable the last good copy stays. Flipped with `make switch NAME=... VALUE=...` (local) or `make aws-switch` (AWS credentials). There is deliberately no HTTP endpoint: no new admin surface.
 
@@ -296,7 +303,7 @@ One DynamoDB item, read by the gateway every `SWITCHES_POLL_S` (10 s); if Dynamo
 
 ## Testing
 
-`make test` runs 187 tests in about 105 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
+`make test` runs 206 tests in about 120 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
 
 | Suite | Covers |
 |---|---|
@@ -317,7 +324,8 @@ One DynamoDB item, read by the gateway every `SWITCHES_POLL_S` (10 s); if Dynamo
 | `test_small_model.py` | titles go to the small model, jobs and chat to the main one; the small model down → fallback to the main model; no small model → nothing changes |
 | `test_export.py` | Markdown and JSON export of one chat; owner-only; the account export is valid JSON with every chat and project file text |
 | `test_quota.py` | the window opens, accumulates and expires; the ledger; a UI user is stopped at the limit (429 `quota`, Retry-After ≈ 5 h, retries refused too), other users and `/v1/chat` are not; usage shows an unopened window; nonsense quota settings stop startup |
-| `cdk/tests/test_stack.py` | 24 template tests: the pre-flight findings above, plus secrets only via Secrets Manager, no local-only setting in any task, Cognito clients, optional search, model bucket read-only (defaults to the models stack's bucket), the models stack keeps its bucket, the AWS-tuned limits and their override, circuit breakers, drain (deregistration 180 s, llama 100/200 with a 120 s stop timeout), point-in-time recovery and the restore path, the optional small model, the worker's window size, course outputs, log retention |
+| `test_planb.py` | prompt cap in the plan, the gateway and the usage meter; the cost model learns prefill/decode/cache and ignores tiny samples; deadline admission refuses hopeless waits and stays off when disabled; `/debug/config` shows the model; brownout levels and their effects (no passages, 1,500-token window, 256-token answers); request ids reach the events; prefill metrics in EMF; a stalled llama is detected and clears; `aws_recommend` reproduces the hand-tuned values, warns on CPU/capacity/test failures, rewrites only `AWS_TUNED`; `aws_measure`'s parsers |
+| `cdk/tests/test_stack.py` | 27 template tests: the pre-flight findings above, plus secrets only via Secrets Manager, no local-only setting in any task, Cognito clients, optional search, model bucket read-only (defaults to the models stack's bucket), the models stack keeps its bucket, the AWS-tuned limits and their override, circuit breakers, drain (deregistration 180 s, llama 100/200 with a 120 s stop timeout), point-in-time recovery and the restore path, the optional small model, the worker's window size, the WAF rule (only `/v1/*`, 429), the optional night schedule, dashboard/alarms reading EMF with its dimension, course outputs, log retention |
 | `test_worker.py` | title end to end, rename wins, no capacity → no receive (no DLQ), index + delete, late index after delete, failing handler → DLQ, reindex backfills every user's chats and a second run does not duplicate |
 
 ---
@@ -421,6 +429,8 @@ Measured with the preset (`results/sim-*`):
 
 ## For the TAs: load-testing the deployed ALB
 
+**Endpoints:** the ALB URL (HTTP) is the primary target; the CloudFront URL also serves `/v1/*` (no caching, `Authorization` forwarded). Through CloudFront the gateway caps the queue wait at `CLOUDFRONT_QUEUE_TIMEOUT_S` (45 s) for requests that carry the origin-verify secret, because CloudFront's origin read timeout is 60 s and a queued request sends no bytes before it has a slot; so overload is still our 429, not CloudFront's 504. A WAF rule limits `/v1/*` to 3,000 requests per 5 minutes per IP at the ALB (10 req/s sustained; `-c waf_limit_per_5min=...` or `-c waf=false` for a presentation with heavier tests). Note: through CloudFront the WAF sees CloudFront's edge addresses, so per-client limiting is coarser on that path; a CloudFront-scope web ACL would fix that (not built).
+
 1. Before the presentation, run `make capacity GATEWAY=http://<ALB DNS>` against the deployed stack. It prints the `duration` / `arrivalCount` for both course files (collapse ≈ 3× capacity, containment ≈ ⅓). Locally it printed collapse 101 over 60 s and containment 44 over 240 s. **AWS numbers will be lower, so use the AWS run.**
 2. How the TAs get in (`V1_AUTH` on the gateway). **The graded AWS stack uses `oauth,open`** (decided 2026-12-13); `key` is local only:
    - `open`: the course's own files and curls work unchanged, with no header.
@@ -447,7 +457,7 @@ Measured with the preset (`results/sim-*`):
 
 **Deployed and measured on 2026-12-15** (step-by-step log: [AWS_DEPLOY_LOG.md](AWS_DEPLOY_LOG.md)). Two stacks: `Week12ClaudeCloneModels` (the model bucket: versioned, private, kept when anything is destroyed; `make aws-bucket`, then `make seed`) and `Week12ClaudeCloneStack` below, which finds the bucket by its fixed name `mini-claude-models-<account>-<region>` (or `-c model_bucket` / `MODEL_BUCKET`). The bucket is not inside the main stack because in one deploy the llama task would start while the new bucket is still empty (the fetcher fails and the deploy rolls back), and a teardown would delete 1.3 GB that then has to be uploaded again.
 
-**Measured:** Fargate gave Graviton3 (Neoverse V1). Decode 25.5 tok/s alone, 51.3 aggregate with 4 slots, max 0.26 req/s (course x86: 0.10–0.17). Prefill ~80 tok/s, 2.5× slower than the M4, so long prompts dominate time to first token. Containment 20/20 (p99 8.5 s), collapse 24 × 200 / 23 × 429 / 0 × 5xx, Break C defended on a 15 s ALB, aborts free the slot through ALB (0.6 s) and CloudFront (after the 10 s resume window). From these, `cdk/task_env.py` `AWS_TUNED` sets the AWS gateway defaults: `LIMIT_OTPM` 3000, `LIMIT_RPM` 10, `LIMIT_ITPM` 8000 (prompt tokens llama had cached are refunded: they cost no prefill), `QUEUE_TIMEOUT_S` 40, `KNOWLEDGE_MAX_TOKENS` 500. The local `.env` keeps the laptop defaults.
+**Measured:** Fargate gave Graviton3 (Neoverse V1). Decode 25.5 tok/s alone, 51.3 aggregate with 4 slots, max 0.26 req/s (course x86: 0.10–0.17). Prefill ~80 tok/s, 2.5× slower than the M4, so long prompts dominate time to first token. Containment 20/20 (p99 8.5 s), collapse 24 × 200 / 23 × 429 / 0 × 5xx, Break C defended on a 15 s ALB, aborts free the slot through ALB (0.6 s) and CloudFront (after the 10 s resume window). From these, `cdk/task_env.py` `AWS_TUNED` sets the AWS gateway defaults: `LIMIT_OTPM` 3000, `LIMIT_RPM` 10, `LIMIT_ITPM` 8000 (prompt tokens llama had cached are refunded: they cost no prefill), `QUEUE_TIMEOUT_S` 40, `KNOWLEDGE_MAX_TOKENS` 500, and since plan B `CHAT_PROMPT_MAX_TOKENS` 2500 (gateway and worker) and llama's `LLAMA_CACHE_RAM` 3072 MiB. The local `.env` keeps the laptop defaults. Plan B4 adds a WAF rate limit on `/v1/*` (`-c waf=false` removes it) and an optional `-c night_schedule=05:00-13:00`.
 
 **The stack (`cdk/stack.py`, `Week12ClaudeCloneStack`):**
 
@@ -514,18 +524,20 @@ Scale inference to 0 overnight with `make aws-sleep`.
 
 ## Roadmap
 
-After the first deploy and its measurements, in this order:
+Plan B was revised after the first AWS measurements (prefill, not queue sizing, is the lever) and **built** on 2026-12-16; it has not been deployed and measured yet. Next deploy: `make aws-measure`, then `make aws-recommend`.
 
-| Step | What | Why | Cost |
-|---|---|---|---|
-| **B1** | max queue from the measured seconds per request (Little's Law), `.env` values become caps | Fargate CPUs differ from run to run; a fixed queue either times out or turns people away too early | none |
-| **B2** | brownout steps switched on automatically as the queue fills (pause background → no passages → 256-token answers → 429) | more answers per slot before refusing anyone | none |
-| **B3** | alarms on time to first token p95, the 429 rate and "slots busy, no tokens for 2 min" (a hung llama); request ids through SQS | slow degradation and hangs, which `/health` does not show | none |
-| **B4** | WAF rate limit per IP on keyless `/v1/chat` (or `V1_OPEN_CIDRS`), scheduled scale-down at night | anyone with the URL can fill the queue; forgetting `aws-sleep` costs money | ~$6/month |
-| **C** | admission control in a sidecar next to llama-server (same OpenAI-compatible API, 429 + Retry-After); gateways keep auth, storage and streaming | two gateways in two AZs become safe: no single gateway, deploy overlap stops mattering | small CPU in the llama task; ~2–3 days |
-| **after C** | autoscaling inference on queue depth: target tracking on `RequestsQueued` / `AdmissionQueued`, max 2 tasks, scale in after 10 idle minutes; the gateway picks the least-loaded sidecar | sustained load gets a second llama task. Needs C first: today the gateway's semaphore counts 4 slots and would not use a second task correctly (or would oversubscribe it) | +$0.16/h while scaled out |
+| Step | What | Status |
+|---|---|---|
+| **B0** | prefill: 3 GB prompt cache on AWS, 2,500-token chat prompt cap (shared with the summarizer), cached tokens refunded from the input limit | built, tested locally |
+| **B1** | token-aware cost model + deadline admission (429 `wait_too_long`) | built, tested locally |
+| **B2** | automatic brownout ladder (chat UI only) | built, tested locally |
+| **B3** | request ids, prefill/queue split, cache hit %, stalled-llama detector, alarms; dashboard dimension fix | built, synth-tested |
+| **B4** | WAF rate limit on `/v1/*` (~$6/month), optional night scale-down | built, synth-tested |
+| **B5** | `make aws-measure` + `make aws-recommend` (formulas reproduce the hand tuning) | built, unit-tested; needs a deployed stack |
+| **C** | admission control (with its cost model) in a sidecar next to llama-server; gateways keep auth, storage and streaming | next; ~2–3 days |
+| **after C** | autoscaling inference on queue depth, max 2 tasks; measure the full cold start first (model pull 2.2 s and load 0.9 s are fast; Fargate start and image pull are not measured yet) | after C |
 
-The last step is the course's Break E (scale-out lag): a new task needs about 2 minutes (S3 pull + model load), so autoscaling helps sustained load, not spikes. Admission control (429 + Retry-After) still has to absorb the first minutes of a spike.
+Why not let the live system retune its limits: speed measured under load is below true capacity, so the limits would shrink exactly during a collapse test, and the TAs' arrival counts assume a fixed capacity. Bounded runtime estimates (Retry-After, deadline admission) are the safe part of that idea and are in B1.
 
 ## Repo layout
 
@@ -542,10 +554,11 @@ services/web/                   UI (index.html, app.js, styles.css, vendor/) + n
 infra/local/                    Prometheus, Grafana dashboard, ALB-like idle-timeout proxy (Break C)
 load-test/                      course containment + collapse (with x-api-key), TTFT ramp + processor.js
 scripts/                        measure_throughput, break_scenarios (course), break_local (H-K), llm_auth (key/OAuth),
-                                 run_evidence.sh, summarize_artillery, seed (S3 upload), aws_preflight, aws_smoke
-tests/                          fake_llama + 163 tests
+                                 run_evidence.sh, summarize_artillery, seed (S3 upload), aws_preflight, aws_smoke,
+                                 aws_abort_test, aws_measure + aws_recommend (plan B5)
+tests/                          fake_llama + 179 tests
 cdk/                            stack.py (AWS), task_env.py (every container's settings + AWS_TUNED), app.py,
-                                 models_stack.py + models_app.py (the model bucket), tests/ (24)
+                                 models_stack.py + models_app.py (the model bucket), tests/ (27)
 .github/workflows/ci.yml        CI: tests on Linux + Windows, cdk synth, compose/script/line-ending checks, make.ps1 parse
 make.ps1                        Windows PowerShell port of the Makefile (results go to results/windows/)
 results/                        evidence from machine A (macOS); results/windows/ from machine B (Windows)
