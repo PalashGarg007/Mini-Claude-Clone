@@ -2,7 +2,7 @@
 
 **What it is:** a Claude-style chat app running on a small open model. **Qwen3.5-2B** (Q4_K_M GGUF, 1.3 GB) is served by **llama.cpp's llama-server** on CPU only. Around the model sits a real system: login, chat history, streaming, Stop, rate limits, overload control, async titles, search, metrics, and load and failure tests.
 
-**Status:** local Docker is built and tested on two machines (macOS and Windows). AWS (CDK, Fargate ARM64) is designed but not deployed yet.
+**Status:** local Docker is built and tested on two machines (macOS and Windows), each with a full before/after evidence run. AWS (CDK, Fargate ARM64) was deployed, measured and tuned on 2026-12-15, then torn down to stop billing; `make aws-deploy` brings it back.
 
 **Long version:** every design decision, llama flag and measured table is in [docs/DESIGN.md](docs/DESIGN.md). Raw numbers are in [results/](results/).
 
@@ -181,6 +181,8 @@ Then three new components:
 
 **Step 15: AWS.** We deployed the stack (21 minutes the first time, OpenSearch being most of it; updates take 3–8 minutes), with the model bucket in its own small stack so a teardown never deletes the model. The smoke test passed 17/17 on the first try. Fargate gave us Graviton3 cores, and the ARM64 choice paid off: 51 aggregate tok/s and 0.26 req/s, against 19–33 tok/s and 0.10–0.17 req/s in the course's x86 runs. The course tests behaved as designed: containment 20/20 at 8.4 s; collapse 24 served and 23 turned away with a fast 429, zero server errors; Break C defended on a real 15-second ALB (200 after 21 s instead of a 504). The surprise was prefill: Graviton3 reads prompts at ~80 tok/s, 2.5× slower than the M4, so a long prompt, not the answer, is what users wait for. We retuned from the numbers: per-user limits that no longer promise more than the cluster delivers (10 messages, 3,000 output and 8,000 input tokens per minute, with cached prompt tokens refunded because they cost no prefill), a 40 s chat queue timeout, and file passages cut to 500 tokens. The graded path measured the same after the tuning.
 
+**Step 16: the full evidence run on machine B.** Until now machine B had only the load tests and the clone side of the Break scenarios. We ported `scripts/run_evidence.sh` to PowerShell (`scripts/run_evidence.ps1`), so machine B now produces the same 43 files as machine A, before and after, into `results/windows/`. The run also found a bug in the tests: `make test` loads `.env`, and a developer's random `INTERNAL_TOKEN` reached the test gateways, so four tests failed with 403s on any machine with a real `.env`. The test fixtures now clear every `.env` setting, so tests always run against the code defaults. Results: every defense holds on the slower machine (table in section 5), and Break H showed the one new weakness, two queue timeouts when a long turn and a background summary meet on a slow CPU.
+
 ---
 
 ## 5. Test results
@@ -233,18 +235,26 @@ Up to 4 users, TTFT stays under 0.6 s. Beyond that, the wait is visible queueing
 - **Containment:** 12/12 OK, p99 4.9 s.
 - **Collapse:** 30/30 OK, p99 8.9 s.
 
-**Machine A and machine B side by side** (same stack, same settings):
+**Machine A and machine B side by side** (same stack, same settings; machine B from its full evidence run on 2026-12-16, `.\scripts\run_evidence.ps1`, files in [results/windows/](results/windows/)):
 
 | Metric | Machine A (macOS) | Machine B (Windows) |
 |---|---|---|
-| single request tok/s | 46.6 | 33.8 |
-| aggregate tok/s (4 at once) | 111 | 60.2 |
-| max sustainable rate | 0.56 req/s | 0.30 req/s |
-| containment | 12/12 OK, p99 4.9 s | 12/12 OK, p99 6.4 s |
-| collapse | 30/30 OK, p99 8.9 s | 21 × 200, 9 × 429, 0 × 5xx, p99 24.1 s |
-| Break A (1 slot) | 16 × 200, 14 × 429, 0 × 5xx, p99 14 s | 11 × 200, 19 × 429, 0 × 5xx, p99 16.2 s |
+| single request tok/s | 46.6 | 30.1 |
+| aggregate tok/s (4 at once) | 111 | 53.7 |
+| max sustainable rate | 0.56 req/s | 0.27 req/s |
+| containment | 12/12 OK, p99 4.9 s | 12/12 OK, p99 6.7 s |
+| collapse | 30/30 OK, p99 8.9 s | 21 × 200, 9 × 429, 0 × 5xx, p99 24.6 s |
+| TTFT ramp, 16 users | 36 × 200, 12 × 429, 113 tok/s | 24 × 200, 24 × 429, 58 tok/s |
+| Break A, base (1 slot) | 29 × 200, 1 × 5xx, p99 60.5 s | 20 × 200, **10 × 5xx**, p99 66.9 s |
+| Break A, clone (1 slot) | 16 × 200, 14 × 429, 0 × 5xx, p99 14 s | 11 × 200, 19 × 429, 0 × 5xx, p99 16.2 s |
+| Break B, short p99: base / lane / lane + batch 256 | 85 / 48.5 / 31.9 s | 90.2 / 38.2 / 30.0 s |
+| Break C, base / clone | 504 × 2 / 4 of 4 × 200 | 504 × 2 / 4 of 4 × 200 |
+| Break D leaks, base / normalized / default | 3 / 0 / 0 | 2 / 0 / 0 |
+| Break H, defended turns | 24/24 | 22/24 |
 
-Machine B's capacity is 0.30 req/s, so on machine B the course collapse rate (0.5 req/s) is above capacity. The gateway sheds the excess with 429s instead of failing.
+Machine B has half of machine A's capacity (0.27 req/s), so the course collapse rate (0.5 req/s) is already above it. The gateway sheds the excess with 429s instead of failing, and the base gateway's failures grow from 1 to 10 server errors in Break A. Every defense holds on both machines.
+
+The one difference is Break H. On machine B two of 24 turns timed out after 20 s in the gateway's queue. A turn there needs about 20 s just to read its 3,250-token prompt. At the first failure, a background conversation summary of the same chat, also a long prefill, was running and finished 1.5 s later. On the slower CPU, the two did not both fit in the 20 s chat queue timeout. The fix is the AWS tuning (a 40 s chat queue timeout), or keeping summaries off the main model (the small background model).
 
 **AWS simulation ("poison pill", `make up-aws-sim`).** Both machines run well above Fargate's speed (machine A about 3×), so the timeouts were never tested at Fargate speed. Capping llama-server's CPU reproduces the course's Fargate measurements ([results/sim-cpu-sweep.md](results/sim-cpu-sweep.md)):
 
@@ -287,7 +297,7 @@ The `—` cells are scenarios that only the clone was tested on.
 
 Apple Silicon and x86 both work. On x86, set `LLAMA_PLATFORM=linux/amd64 PY_PLATFORM=linux/amd64`.
 
-**On Windows** (PowerShell 5.1, no `make` needed), every target has the same name: `.\make.ps1 up`, `.\make.ps1 test`, `.\make.ps1 up-aws-sim SIM_INTERRUPT_RATE=0.05`. Its results go to `results\windows\`. If scripts are blocked: `powershell -ExecutionPolicy Bypass -File .\make.ps1 <target>`. `bench` and `scripts/run_evidence.sh` need WSL.
+**On Windows** (PowerShell 5.1, no `make` needed), every target has the same name: `.\make.ps1 up`, `.\make.ps1 test`, `.\make.ps1 up-aws-sim SIM_INTERRUPT_RATE=0.05`. Its results go to `results\windows\`. If scripts are blocked: `powershell -ExecutionPolicy Bypass -File .\make.ps1 <target>`. `bench` needs WSL. The evidence run is `.\scripts\run_evidence.ps1` (same steps as `scripts/run_evidence.sh`, into `results\windows\`).
 
 **Start it:**
 
@@ -312,8 +322,17 @@ make venv && make test                      # 187 tests, no Docker needed
 make capacity                               # tok/s, max rate, Artillery settings for the TAs
 make loadtest                               # course containment + collapse, TTFT ramp
 make break-A                                # also break-B, -C, -D, -H, -I, -J, -K
-bash scripts/run_evidence.sh                # reruns everything into results/
+bash scripts/run_evidence.sh                # reruns everything into results/ (~50 min; `make up` first)
 ```
+
+On Windows the same steps are `.\make.ps1 test`, `.\make.ps1 capacity`, `.\make.ps1 loadtest`, `.\make.ps1 break-A` and the full evidence run:
+
+```powershell
+.\scripts\run_evidence.ps1                  # every step into results\windows\ (~45 min; .\make.ps1 up first)
+.\scripts\run_evidence.ps1 C I K            # only some steps
+```
+
+The evidence run needs the W12 base gateway for the "before" half (steps A–D). It looks for it at `..\W12\capstone-llm-serving\services\gateway`, then `..\..\capstone-llm-serving\services\gateway`; set `BASELINE_GATEWAY_DIR` if yours is elsewhere. Run it on the core stack (`.\make.ps1 up`, with the optional profiles stopped): it restarts llama-server and the gateway between steps with `.env` settings, so optional services only take CPU from the measurements.
 
 **Quick API check** (API key, then OAuth token):
 
