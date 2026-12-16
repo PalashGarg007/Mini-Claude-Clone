@@ -303,7 +303,7 @@ One DynamoDB item, read by the gateway every `SWITCHES_POLL_S` (10 s); if Dynamo
 
 ## Testing
 
-`make test` runs 205 tests in about 120 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
+`make test` runs 206 tests in about 120 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
 
 | Suite | Covers |
 |---|---|
@@ -556,7 +556,7 @@ load-test/                      course containment + collapse (with x-api-key), 
 scripts/                        measure_throughput, break_scenarios (course), break_local (H-K), llm_auth (key/OAuth),
                                  run_evidence.sh, summarize_artillery, seed (S3 upload), aws_preflight, aws_smoke,
                                  aws_abort_test, aws_measure + aws_recommend (plan B5)
-tests/                          fake_llama + 178 tests
+tests/                          fake_llama + 179 tests
 cdk/                            stack.py (AWS), task_env.py (every container's settings + AWS_TUNED), app.py,
                                  models_stack.py + models_app.py (the model bucket), tests/ (27)
 .github/workflows/ci.yml        CI: tests on Linux + Windows, cdk synth, compose/script/line-ending checks, make.ps1 parse

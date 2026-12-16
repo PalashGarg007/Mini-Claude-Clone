@@ -1,0 +1,20 @@
+[13:42:52] capacity (4 slots)
+[13:43:35] containment (4 slots)
+[13:48:00] collapse (4 slots)
+[13:49:26] streaming TTFT ramp 1-16 users
+[13:52:41] A baseline: 1 slot, collapse
+[13:55:23] A clone: 1 slot, collapse
+[13:57:04] B baseline: long prompts + containment
+[14:01:30] B clone (lane only, llama -b 2048 -ub 512): long prompts + containment
+[14:06:19] B clone + llama -b 256 -ub 256 (the default)
+[14:10:46] C baseline: 4s idle proxy
+[14:12:02] C clone: 4s idle proxy, JSON heartbeat 2 s
+[14:13:27] D baseline: secret in prompt, naive filter x3
+[14:13:46] D clone: same demo setup + normalized filter x3
+[14:14:02] D clone: default (no secret in prompt) x3
+[14:15:00] H context
+[14:23:41] I crash
+[14:24:01] J oom
+[14:24:19] K stampede
+[14:26:14] summary
+[14:26:14] done: capacity load ramp A B Bub C D H I J K summary

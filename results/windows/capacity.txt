@@ -4,34 +4,34 @@ Warming up (first request may include model page-in)...
 Phase 1 - one request at a time:
   requests ok / failed      : 3 / 0
   output tokens (median)    : 200
-  TTFT ms (median)          : 92
-  tokens/s per request (med): 33.8
-  seconds per request (med) : 6.0
+  TTFT ms (median)          : 82
+  tokens/s per request (med): 30.1
+  seconds per request (med) : 6.8
 
 Phase 2 - 4 requests at once (all slots busy):
   requests ok / failed      : 4 / 0
   output tokens (median)    : 200
-  TTFT ms (median)          : 179
-  tokens/s per request (med): 15.3
-  seconds per request (med) : 13.3
+  TTFT ms (median)          : 632
+  tokens/s per request (med): 14.1
+  seconds per request (med) : 14.9
 
-Aggregate tokens/s at full load : 60.2
-Single-slot tokens/s            : 33.8
+Aggregate tokens/s at full load : 53.7
+Single-slot tokens/s            : 30.1
 Scaling efficiency              : 45% of perfect (4 slots x single)
 
-Little's Law with YOUR numbers (seconds per request at full load = 13.3s):
-  max sustainable arrival rate with 4 slots: 0.30 requests/s
+Little's Law with YOUR numbers (seconds per request at full load = 14.9s):
+  max sustainable arrival rate with 4 slots: 0.27 requests/s
       arrivals/s    slots needed
-            0.10             1.3
-            0.25             3.3
-            0.50             6.6
-            1.00            13.3
-            2.00            26.6
-            5.00            66.4
+            0.10             1.5
+            0.25             3.7
+            0.50             7.4
+            1.00            14.9
+            2.00            29.7
+            5.00            74.3
 
 Artillery settings for the TAs (MCC):
-  load-test.yml             duration: 60   arrivalCount: 55   (~0.92/s = 3x capacity: must collapse)
-  load-test-containment.yml duration: 240  arrivalCount: 24   (~0.100/s = 1/3 capacity: must stay clean)
+  load-test.yml             duration: 60   arrivalCount: 49   (~0.82/s = 3x capacity: must collapse)
+  load-test-containment.yml duration: 240  arrivalCount: 21   (~0.087/s = 1/3 capacity: must stay clean)
 
 Caveat: 'slots needed' assumes each slot keeps the full-load speed.
 Adding slots on the same vCPUs makes every request slower, so the

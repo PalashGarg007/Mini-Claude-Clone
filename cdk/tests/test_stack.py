@@ -196,7 +196,7 @@ def test_ui_paths_in_app_js_are_all_covered():
     """If app.js starts calling a new top-level gateway path, CloudFront must learn it too."""
     import re
     from stack import SERVICES
-    js = (SERVICES / "web" / "app.js").read_text()
+    js = (SERVICES / "web" / "app.js").read_text(encoding="utf-8")
     paths = set(re.findall(r'(?:fetch|api|json)\(\s*"(/[a-z0-9_-]+)', js))
     assert paths and paths <= {"/api", "/auth", "/ready"}, paths
 
