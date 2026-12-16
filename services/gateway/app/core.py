@@ -72,7 +72,8 @@ async def generate(admission: Admission, llm: LlmClient, safety: SafetyFilter, g
                    long_threshold: int, temperature: float, enable_thinking: bool, ticket: Optional[Ticket] = None):
     """Async generator of ("delta", text) and ("blocked", reason). Raises Rejected / LlmError."""
     if ticket is None:
-        ticket = await admission.acquire(gr.priority, long=gr.prompt_tokens >= long_threshold, timeout=gr.queue_timeout)
+        ticket = await admission.acquire(gr.priority, long=gr.prompt_tokens >= long_threshold, timeout=gr.queue_timeout,
+                                         est_s=admission.estimate(gr.prompt_tokens, gr.max_tokens))
     stats.queue_ms = round(ticket.waited_s * 1000, 1)
     hold = HoldBack(safety) if gr.apply_safety else None
     completed = False
@@ -110,6 +111,11 @@ async def generate(admission: Admission, llm: LlmClient, safety: SafetyFilter, g
                 yield ("delta", out)
         completed = True
     finally:
+        if completed and stats.ttft_ms is not None:     # teach the cost model what this request cost
+            total_s = (time.monotonic() - stats.start)
+            prefill_s = max(0.0, stats.ttft_ms / 1000 - (stats.queue_ms or 0) / 1000)
+            admission.observe(stats.prompt_tokens, stats.cached_tokens, prefill_s, stats.output_tokens,
+                              max(0.0, total_s - stats.ttft_ms / 1000))
         admission.release(ticket, completed=completed)
 
 

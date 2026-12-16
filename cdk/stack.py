@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 
 from aws_cdk import (CfnOutput, Duration, RemovalPolicy, SecretValue, Stack, Tags)
+from aws_cdk import aws_applicationautoscaling as appscaling
 from aws_cdk import aws_cloudfront as cf
 from aws_cdk import aws_cloudfront_origins as origins
 from aws_cdk import aws_cloudwatch as cw
@@ -36,6 +37,7 @@ from aws_cdk import aws_s3_deployment as s3deploy
 from aws_cdk import aws_secretsmanager as sm
 from aws_cdk import aws_servicediscovery as sd
 from aws_cdk import aws_sqs as sqs
+from aws_cdk import aws_wafv2 as waf
 from constructs import Construct
 
 import models_stack
@@ -307,6 +309,40 @@ class ClaudeCloneStack(Stack):
                             action=elbv2.ListenerAction.fixed_response(404, content_type="application/json",
                                                                        message_body='{"detail":"Not Found"}'))
 
+        # ------------------------------------------------------------ B4: WAF on keyless /v1/chat
+        if ctx["waf"] == "true":
+            # V1_AUTH=open lets anyone with the URL fill the queue; a per-IP rate limit on /v1/* at
+            # the ALB stops one client from doing it. UI traffic comes through CloudFront (/api, /auth)
+            # and is not matched. Blocked requests get a 429, like admission control.
+            def vis(name):
+                return waf.CfnWebACL.VisibilityConfigProperty(cloud_watch_metrics_enabled=True, metric_name=name,
+                                                               sampled_requests_enabled=True)
+            v1_only = waf.CfnWebACL.StatementProperty(byte_match_statement=waf.CfnWebACL.ByteMatchStatementProperty(
+                search_string="/v1/", positional_constraint="STARTS_WITH",
+                field_to_match=waf.CfnWebACL.FieldToMatchProperty(uri_path={}),
+                text_transformations=[waf.CfnWebACL.TextTransformationProperty(priority=0, type="NONE")]))
+            acl = waf.CfnWebACL(
+                self, "V1RateLimit", scope="REGIONAL", default_action=waf.CfnWebACL.DefaultActionProperty(allow={}),
+                visibility_config=vis("mcc-v1-acl"),
+                rules=[waf.CfnWebACL.RuleProperty(
+                    name="keyless-v1-per-ip", priority=0, visibility_config=vis("mcc-v1-per-ip"),
+                    action=waf.CfnWebACL.RuleActionProperty(block=waf.CfnWebACL.BlockActionProperty(
+                        custom_response=waf.CfnWebACL.CustomResponseProperty(response_code=429))),
+                    statement=waf.CfnWebACL.StatementProperty(rate_based_statement=waf.CfnWebACL.RateBasedStatementProperty(
+                        limit=n("waf_limit_per_5min"), aggregate_key_type="IP", evaluation_window_sec=300,
+                        scope_down_statement=v1_only)))])
+            waf.CfnWebACLAssociation(self, "V1RateLimitAlb", resource_arn=alb.load_balancer_arn, web_acl_arn=acl.attr_arn)
+
+        # ------------------------------------------------------------ B4: optional night scale-down
+        if ctx["night_schedule"]:
+            off, on = ctx["night_schedule"].split("-")       # "HH:MM-HH:MM", UTC
+            count = n("inference_count")
+            scaling = inf_service.auto_scale_task_count(min_capacity=0, max_capacity=count)
+            for name, at, capacity in (("NightOff", off, 0), ("MorningOn", on, count)):
+                hour, minute = at.split(":")
+                scaling.scale_on_schedule(name, schedule=appscaling.Schedule.cron(hour=str(int(hour)), minute=str(int(minute))),
+                                          min_capacity=capacity, max_capacity=capacity)
+
         # ------------------------------------------------------------ UI: S3 + CloudFront
         site = s3.Bucket(self, "Site", block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
                          enforce_ssl=True, removal_policy=RemovalPolicy.DESTROY, auto_delete_objects=True)
@@ -326,7 +362,9 @@ class ClaudeCloneStack(Stack):
                 viewer_protocol_policy=cf.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 cache_policy=cf.CachePolicy.CACHING_OPTIMIZED),
             # every path the UI calls on the gateway (app.js): /api/*, /auth/config + sign-in, /ready
-            additional_behaviors={"/api/*": api_behavior, "/auth/*": api_behavior, "/ready": api_behavior})
+            # /v1/* too, so the TAs' Artillery works with the CloudFront URL as well as the ALB URL
+            additional_behaviors={"/api/*": api_behavior, "/auth/*": api_behavior, "/ready": api_behavior,
+                                  "/v1/*": api_behavior})
         s3deploy.BucketDeployment(
             self, "SiteFiles", destination_bucket=site, distribution=dist, distribution_paths=["/*"],
             sources=[s3deploy.Source.asset(str(SERVICES / "web"), exclude=["nginx.conf", "Dockerfile"])],
@@ -334,8 +372,10 @@ class ClaudeCloneStack(Stack):
 
         # ------------------------------------------------------------ dashboard + alarms
         ns = "INFO7375/ClaudeClone"
+        # the gateway emits EMF with the dimension Service=gateway: a metric without it is a
+        # different (empty) metric in CloudWatch
         emf = lambda name, stat="Average": cw.Metric(namespace=ns, metric_name=name, statistic=stat,  # noqa: E731
-                                                     period=Duration.minutes(1))
+                                                     dimensions_map={"Service": "gateway"}, period=Duration.minutes(1))
         alarms = [
             cw.Alarm(self, "EventsDlqAlarm", metric=events_dlq.metric_approximate_number_of_messages_visible(),
                      threshold=1, evaluation_periods=1, alarm_description="events DLQ has messages"),
@@ -348,13 +388,34 @@ class ClaudeCloneStack(Stack):
             cw.Alarm(self, "NoHealthyGateway", metric=gw_tg.metrics.healthy_host_count(period=Duration.minutes(1)),
                      threshold=1, comparison_operator=cw.ComparisonOperator.LESS_THAN_THRESHOLD, evaluation_periods=3,
                      alarm_description="no healthy gateway behind the ALB"),
+            # B3: service levels, not only errors
+            cw.Alarm(self, "TtftP95Alarm", metric=emf("TTFTms", "p95"), threshold=45000, evaluation_periods=3,
+                     treat_missing_data=cw.TreatMissingData.NOT_BREACHING,
+                     alarm_description="time to first token p95 above 45 s for 3 minutes (queue + prefill)"),
+            cw.Alarm(self, "RejectionsAlarm", metric=emf("Rejections", "Sum").with_(period=Duration.minutes(5)),
+                     threshold=30, evaluation_periods=2, treat_missing_data=cw.TreatMissingData.NOT_BREACHING,
+                     alarm_description="more than 30 requests refused (429) per 5 minutes, twice in a row"),
+            cw.Alarm(self, "LlamaStalledAlarm", metric=emf("LlamaStalled", "Maximum"), threshold=1, evaluation_periods=2,
+                     treat_missing_data=cw.TreatMissingData.NOT_BREACHING,
+                     alarm_description="slots busy but llama-server produced no tokens (a hang /health does not show)"),
         ]
+        cache_ratio = cw.MathExpression(expression="IF(p > 0, 100 * c / p, 0)", label="prompt cache hit %",
+                                        using_metrics={"c": emf("CachedPromptTokens", "Sum").with_(period=Duration.minutes(5)),
+                                                       "p": emf("PromptTokens", "Sum").with_(period=Duration.minutes(5))},
+                                        period=Duration.minutes(5))
         cw.Dashboard(self, "Dashboard", dashboard_name=DASHBOARD, widgets=[
             [cw.GraphWidget(title="Slots busy / queued", left=[emf("SlotsBusy"), emf("RequestsQueued"), emf("AdmissionQueued")]),
              cw.GraphWidget(title="ALB requests and 5xx", left=[alb.metrics.request_count(),
                                                                 alb.metrics.http_code_target(elbv2.HttpCodeTarget.TARGET_5XX_COUNT)]),
              cw.GraphWidget(title="ALB response time p50 / p99", left=[alb.metrics.target_response_time(statistic="p50"),
                                                                        alb.metrics.target_response_time(statistic="p99")])],
+            [cw.GraphWidget(title="Time to first token: queue vs prefill (p95, ms)",
+                            left=[emf("TTFTms", "p95"), emf("QueueWaitMs", "p95"), emf("PrefillMs", "p95")]),
+             cw.GraphWidget(title="Prefill tok/s and prompt cache hit %", left=[emf("PrefillTokensPerSecond", "p50")],
+                            right=[cache_ratio]),
+             cw.GraphWidget(title="Brownout level, 429s, stalls",
+                            left=[emf("BrownoutLevel", "Maximum"), emf("LlamaStalled", "Maximum")],
+                            right=[emf("Rejections", "Sum")])],
             [cw.AlarmStatusWidget(title="Alarms", alarms=alarms, width=24)]])
 
         # ------------------------------------------------------------ outputs

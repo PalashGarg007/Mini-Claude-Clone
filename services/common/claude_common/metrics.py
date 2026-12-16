@@ -27,12 +27,18 @@ ADMISSION_QUEUED = Gauge("mcc_admission_queued", "Requests waiting for a slot", 
 LLAMA_PROCESSING = Gauge("mcc_llama_requests_processing", "llama-server requests_processing (slots busy)")
 LLAMA_DEFERRED = Gauge("mcc_llama_requests_deferred", "llama-server requests_deferred (its own queue)")
 LLAMA_UP = Gauge("mcc_llama_up", "1 if llama-server /health is 200")
+LLAMA_STALLED = Gauge("mcc_llama_stalled", "1 if slots are busy but llama-server produced no tokens for STALL_S")
+PREFILL = Histogram("mcc_prefill_seconds", "Time from slot granted to first token (prompt reading)", ["route"],
+                    buckets=TTFT_BUCKETS)
+BROWNOUT_LEVEL = Gauge("mcc_brownout_level", "Brownout step of the last chat request (0 normal .. 4 shortest answers)")
 CONTEXT_DROPPED = Counter("mcc_context_dropped_messages_total", "Old messages trimmed to fit the context window")
 
 UNITS = {"TTFTms": "Milliseconds", "TotalMs": "Milliseconds", "QueueWaitMs": "Milliseconds",
          "OutputTokens": "Count", "OutputTokensPerSecond": "Count/Second", "SlotsBusy": "Count",
          "RequestsQueued": "Count", "AdmissionQueued": "Count", "Rejections": "Count",
-         "UpstreamErrors": "Count", "SafetyBlocks": "Count", "CachedPromptTokens": "Count"}
+         "UpstreamErrors": "Count", "SafetyBlocks": "Count", "CachedPromptTokens": "Count",
+         "PromptTokens": "Count", "PrefillMs": "Milliseconds", "PrefillTokensPerSecond": "Count/Second",
+         "BrownoutLevel": "None", "LlamaStalled": "Count"}
 
 
 class Emf:

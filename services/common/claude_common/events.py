@@ -20,9 +20,14 @@ from typing import Optional
 
 import boto3
 
+from . import reqid
+
 
 def log(**fields):
     fields.setdefault("ts", round(time.time(), 3))
+    rid = reqid.current()
+    if rid:
+        fields.setdefault("request_id", rid)
     print(json.dumps(fields, default=str), flush=True)
 
 
@@ -53,6 +58,8 @@ class EventPublisher:
     async def publish(self, event_type: str, **payload) -> None:
         if not self.url_for(event_type):
             return
+        if reqid.current() and "request_id" not in payload:
+            payload["request_id"] = reqid.current()      # the worker logs it: one id end to end
         try:
             await asyncio.to_thread(self._publish, event_type, payload)
         except Exception as exc:  # noqa: BLE001 - best effort, never fail the request

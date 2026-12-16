@@ -8,6 +8,7 @@ import httpx
 from fastapi import Header, HTTPException, Request
 
 from claude_common import metrics as M
+from claude_common import reqid
 from claude_common.admission import Admission
 from claude_common.auth import Authenticator, AuthError, ip_allowed, parse_api_keys, principal_for_key
 from claude_common.config import Settings, methods, running_in_ecs
@@ -27,6 +28,9 @@ COURSE_SYSTEM_PROMPT = ("You are Capstone, a concise and helpful assistant. "
 def log(**fields):
     fields.setdefault("component", "gateway")
     fields.setdefault("ts", round(time.time(), 3))
+    rid = reqid.current()
+    if rid:
+        fields.setdefault("request_id", rid)
     print(json.dumps(fields, default=str), flush=True)
 
 
@@ -45,7 +49,7 @@ class State:
         self.llama_deferred = 0.0
         self.llama_up = False
         self.admission = Admission(settings.slots, settings.max_queue, settings.long_prompt_lanes,
-                                   deferred_fn=lambda: self.llama_deferred)
+                                   deferred_fn=lambda: self.llama_deferred, deadline=settings.admission_deadline)
         # small background model: its own client and its own admission (its own slots)
         self.bg_llm = (LlmClient(settings.background_inference_url, http, settings.connect_timeout_s,
                                  settings.first_token_timeout_s, settings.inter_token_timeout_s)
@@ -60,6 +64,7 @@ class State:
         self.emf = M.Emf(settings.emit_emf, settings.metric_namespace)
         self.active: Dict[str, asyncio.Queue] = {}    # chat_id -> control queue (Stop button)
         self.draining = False                         # SIGTERM: finish open streams, take no new work
+        self.llama_stalled = False
         self.runs: Dict[str, object] = {}             # chat_id -> AnswerRun (resumable answers)
         self.switches = dict(SW.DEFAULTS)             # runtime switches (claude_common/switches.py)
         self.knowledge = IndexCache(8)                # project_id -> BM25 index of its files
@@ -110,7 +115,8 @@ class State:
 
     async def poll_metrics(self) -> None:
         """llama-server /metrics -> Prometheus gauges, the admission guard, and EMF."""
-        last_emf = 0.0
+        last_emf, last_rejections = 0.0, 0.0
+        tokens_seen, tokens_moved_at = None, time.monotonic()
         while True:
             try:
                 self.llama_up = (await self.llm.health()) == 200
@@ -123,8 +129,19 @@ class State:
                 if self.llama_up:
                     prom = await self.llm.metrics()
                     self.llama_deferred = prom.get("llamacpp:requests_deferred", 0.0)
-                    M.LLAMA_PROCESSING.set(prom.get("llamacpp:requests_processing", 0.0))
+                    processing = prom.get("llamacpp:requests_processing", 0.0)
+                    M.LLAMA_PROCESSING.set(processing)
                     M.LLAMA_DEFERRED.set(self.llama_deferred)
+                    # hung llama: slots busy but its token counter has not moved for STALL_S
+                    # (/health stays 200 in that state, so only this catches it)
+                    tokens = prom.get("llamacpp:tokens_predicted_total")
+                    if tokens is not None and tokens != tokens_seen:
+                        tokens_seen, tokens_moved_at = tokens, time.monotonic()
+                    stalled = processing > 0 and time.monotonic() - tokens_moved_at > self.s.stall_s
+                    if stalled and not self.llama_stalled:
+                        log(event="llama_stalled", busy_slots=processing, silent_s=round(time.monotonic() - tokens_moved_at))
+                    self.llama_stalled = stalled
+                    M.LLAMA_STALLED.set(1 if stalled else 0)
                 else:
                     self.llama_deferred = 0.0
             except (httpx.HTTPError, ValueError) as exc:
@@ -134,8 +151,12 @@ class State:
             M.ADMISSION_QUEUED.labels("background").set(self.admission.queued_background)
             if time.time() - last_emf >= 10:
                 last_emf = time.time()
+                rejections = sum(s.value for m in M.REJECTIONS.collect() for s in m.samples
+                                 if s.name.endswith("_total"))
                 self.emf.emit(SlotsBusy=M.LLAMA_PROCESSING._value.get(), RequestsQueued=self.llama_deferred,
-                              AdmissionQueued=self.admission.queued_user)
+                              AdmissionQueued=self.admission.queued_user, Rejections=rejections - last_rejections,
+                              LlamaStalled=1 if self.llama_stalled else 0)
+                last_rejections = rejections
             await asyncio.sleep(self.s.metrics_poll_s)
 
 

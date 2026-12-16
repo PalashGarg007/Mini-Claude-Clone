@@ -180,7 +180,7 @@ def test_model_bucket_defaults_to_the_models_stack_and_is_read_only_on_the_key(m
 def test_cloudfront_sends_every_gateway_path_the_ui_uses_to_the_alb(t):
     dist = next(iter(t.find_resources("AWS::CloudFront::Distribution").values()))["Properties"]["DistributionConfig"]
     behaviors = {b["PathPattern"]: b for b in dist["CacheBehaviors"]}
-    assert set(behaviors) == {"/api/*", "/auth/*", "/ready"}
+    assert set(behaviors) == {"/api/*", "/auth/*", "/ready", "/v1/*"}             # /v1: the TAs may use either URL
     for b in behaviors.values():
         assert b["CachePolicyId"] == CACHING_DISABLED                 # user A's sidebar is never cached for B
         assert b["OriginRequestPolicyId"] == ALL_VIEWER_EXCEPT_HOST    # forwards Authorization
@@ -298,3 +298,37 @@ def test_aws_tuned_limits_and_overrides(t):
         ("3000", "10", "8000", "40", "500")
     over = env_of(containers(synth(gateway_env=json.dumps({"LIMIT_OTPM": "5000"})))["gateway"])
     assert over["LIMIT_OTPM"] == "5000" and over["LIMIT_RPM"] == "10"          # -c gateway_env wins
+
+
+def test_waf_rate_limits_only_v1(t):
+    acl = next(iter(t.find_resources("AWS::WAFv2::WebACL").values()))["Properties"]
+    assert acl["Scope"] == "REGIONAL" and acl["DefaultAction"] == {"Allow": {}}
+    rule = acl["Rules"][0]
+    rate = rule["Statement"]["RateBasedStatement"]
+    assert rate["Limit"] == 3000 and rate["AggregateKeyType"] == "IP" and rate["EvaluationWindowSec"] == 300
+    match = rate["ScopeDownStatement"]["ByteMatchStatement"]
+    assert match["SearchString"] == "/v1/" and match["PositionalConstraint"] == "STARTS_WITH"
+    assert rule["Action"]["Block"]["CustomResponse"]["ResponseCode"] == 429
+    t.resource_count_is("AWS::WAFv2::WebACLAssociation", 1)
+    synth(waf="false").resource_count_is("AWS::WAFv2::WebACL", 0)
+
+
+def test_night_schedule_is_optional(t):
+    t.resource_count_is("AWS::ApplicationAutoScaling::ScalableTarget", 0)          # off by default
+    night = synth(night_schedule="05:00-13:00")
+    target = next(iter(night.find_resources("AWS::ApplicationAutoScaling::ScalableTarget").values()))["Properties"]
+    actions = {a["ScheduledActionName"]: a for a in target["ScheduledActions"]}
+    assert actions["NightOff"]["Schedule"] == "cron(0 5 * * ? *)"
+    assert actions["NightOff"]["ScalableTargetAction"] == {"MinCapacity": 0, "MaxCapacity": 0}
+    assert actions["MorningOn"]["Schedule"] == "cron(0 13 * * ? *)"
+    assert actions["MorningOn"]["ScalableTargetAction"] == {"MinCapacity": 1, "MaxCapacity": 1}
+
+
+def test_dashboard_reads_emf_with_its_dimension_and_new_alarms(t):
+    dash = json.dumps(t.find_resources("AWS::CloudWatch::Dashboard"))
+    assert "Service" in dash and "PrefillMs" in dash and "PromptTokens" in dash
+    names = [a["Properties"].get("AlarmDescription", "") for a in t.find_resources("AWS::CloudWatch::Alarm").values()]
+    assert any("first token" in n for n in names) and any("429" in n for n in names) and any("no tokens" in n for n in names)
+    ttft = [a["Properties"] for a in t.find_resources("AWS::CloudWatch::Alarm").values()
+            if "first token" in a["Properties"].get("AlarmDescription", "")][0]
+    assert ttft["Dimensions"] == [{"Name": "Service", "Value": "gateway"}] and ttft["ExtendedStatistic"] == "p95"

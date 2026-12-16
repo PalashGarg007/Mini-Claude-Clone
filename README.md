@@ -88,6 +88,8 @@
 - [x] Optional small background model (Qwen3.5-0.8B): titles and summaries never take a main-model slot; falls back to the main model if it is down (`make up-small`, `-c background_model=true`)
 - [x] Export: one chat as Markdown or JSON, or the whole account (chats, projects, file text) as one JSON file
 - [x] Recovery: DynamoDB point-in-time recovery (any second of the last 35 days) with a restore path (`-c table_name=<restored>`)
+- [x] Prefill-aware admission (plan B): a learned cost model (prefill and decode speed, cache hit ratio) gives token-aware Retry-After and refuses at once (429 `wait_too_long`) a request that would only wait and time out; an automatic brownout ladder (no file passages → shorter history → shorter answers) before refusing anyone; a 2,500-token chat prompt cap and a 3 GB prompt cache on AWS
+- [x] Operations (plan B): request ids from the gateway through SQS to the worker logs; alarms on time to first token p95, 429s and a stalled llama; a dashboard that splits the first token into queue and prefill; WAF rate limit on keyless `/v1/chat`; optional night scale-down; `make aws-measure` + `make aws-recommend`
 - [x] CI (GitHub Actions): tests on Linux and Windows, `cdk synth`, compose/script/line-ending checks on every push
 - [x] Projects: folders of chats with shared instructions (counted exactly, capped at 500 tokens, set from `.env`); move chats in and out; deleting a project deletes its chats in the background
 - [x] Project files: upload text files; each message gets the best matching passages (BM25 keyword search, at most 800 tokens) and the answer lists its sources
@@ -98,7 +100,7 @@
 - [x] Safety: no secret in the prompt by default; normalized filter with streaming hold-back
 - [x] Observability: Prometheus + Grafana dashboard (TTFT, tok/s, slots, queue, 429s); CloudWatch EMF for AWS
 - [x] Windows support: `make.ps1`, a PowerShell port of every Makefile target
-- [x] Tests: 187 pytest tests (incl. 24 CDK template tests and 9 AWS settings-parity tests), Artillery load tests, 8 Break scenarios with before/after evidence, a smoke test for local and AWS
+- [x] Tests: 205 pytest tests (incl. 27 CDK template tests and 9 AWS settings-parity tests), Artillery load tests, 8 Break scenarios with before/after evidence, a smoke test for local and AWS
 - [x] AWS stack (CDK) written and pre-flight tested: `cdk synth` clean, template tests green
 - [x] AWS deployment: deployed and measured on Fargate ARM64 (Graviton3); smoke test 17/17, course load tests and Break C on the real ALB (see [docs/AWS_DEPLOY_LOG.md](docs/AWS_DEPLOY_LOG.md))
 
@@ -181,6 +183,14 @@ Then three new components:
 
 **Step 15: AWS.** We deployed the stack (21 minutes the first time, OpenSearch being most of it; updates take 3–8 minutes), with the model bucket in its own small stack so a teardown never deletes the model. The smoke test passed 17/17 on the first try. Fargate gave us Graviton3 cores, and the ARM64 choice paid off: 51 aggregate tok/s and 0.26 req/s, against 19–33 tok/s and 0.10–0.17 req/s in the course's x86 runs. The course tests behaved as designed: containment 20/20 at 8.4 s; collapse 24 served and 23 turned away with a fast 429, zero server errors; Break C defended on a real 15-second ALB (200 after 21 s instead of a 504). The surprise was prefill: Graviton3 reads prompts at ~80 tok/s, 2.5× slower than the M4, so a long prompt, not the answer, is what users wait for. We retuned from the numbers: per-user limits that no longer promise more than the cluster delivers (10 messages, 3,000 output and 8,000 input tokens per minute, with cached prompt tokens refunded because they cost no prefill), a 40 s chat queue timeout, and file passages cut to 500 tokens. The graded path measured the same after the tuning.
 
+**Step 16: plan B, revised by the measurements.** The first deploy changed our priorities: CPU variance turned out small (Graviton3, stable numbers) and the fixed 8-deep queue held up, while prefill (~80 tok/s) turned out to be what users wait for. So:
+- **B0 prefill:** a 3 GB host prompt cache on AWS (more conversations keep their cached start), a 2,500-token cap on what one chat message carries (worst first token ~45 s → ~30 s; the summarizer covers what falls out, and it uses the same cap), and cached prompt tokens refunded from the input limit.
+- **B1 cost model:** admission control now learns prefill speed, decode speed, answer length and the cache hit ratio from finished requests. Retry-After comes from the expected wait (a long prompt costs more than a short one), and a request whose expected wait is longer than its own queue timeout gets a 429 at once instead of waiting and failing.
+- **B2 brownout:** as the queue fills, chat answers get lighter step by step (background waits → no file passages → shorter history → 256-token answers) before anyone is refused; the UI says so. `/v1/chat` is never touched.
+- **B3 operations:** request ids from the gateway into SQS events and the worker logs; EMF metrics for prefill time and speed and prompt tokens (cache hit ratio); a detector for a stalled llama (slots busy, token counter still); alarms on time to first token p95, 429s and stalls. We also found the dashboard had been reading the EMF metrics without their `Service` dimension, so those graphs would have stayed empty.
+- **B4:** a WAF rate limit per IP on `/v1/*` at the ALB (500 per 5 minutes, about twice the collapse test from one IP) and an optional night scale-down (off by default, so a grader never meets a sleeping model).
+- **B5 automation:** `make aws-measure` runs the whole round (CPU sample, capacity, prefill from llama-server's own counters, smoke test, both course tests at the computed TA numbers) and writes the log rows; `make aws-recommend` turns it into suggested limits and TA numbers, warns if the CPU generation or capacity changed, and can rewrite `AWS_TUNED` for a reviewed redeploy. Its formulas reproduce exactly what we chose by hand after the first deploy. We deliberately do not let the live system retune its own limits: speed measured under load is lower than true capacity, so limits would shrink exactly during a collapse test.
+
 ---
 
 ## 5. Test results
@@ -206,7 +216,7 @@ Both machines are faster than Fargate. The AWS results (Fargate 4 vCPU, Graviton
 | cold start pieces | model from S3 in 2.2 s (580 MB/s via the S3 endpoint), llama-server loads it in 0.9 s |
 | smoke test | **17/17** |
 
-**Unit and integration tests:** `make test` passes **187/187** in about 105 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
+**Unit and integration tests:** `make test` passes **205/205** in about 120 s. A fake llama-server and the real gateway run in threads; moto mocks AWS.
 
 **Capacity:**
 
@@ -308,7 +318,7 @@ open http://localhost:8080   # sign in with any name
 **Test it:**
 
 ```bash
-make venv && make test                      # 187 tests, no Docker needed
+make venv && make test                      # 205 tests, no Docker needed
 make capacity                               # tok/s, max rate, Artillery settings for the TAs
 make loadtest                               # course containment + collapse, TTFT ramp
 make break-A                                # also break-B, -C, -D, -H, -I, -J, -K
@@ -339,6 +349,8 @@ curl -s localhost:8000/v1/chat -H "Authorization: Bearer $(make -s oauth-token)"
 
 **Measured on the deployed stack (2026-12-15):** `load-test.yml` duration **60**, arrivalCount **47** (3× capacity, must collapse); `load-test-containment.yml` duration **240**, arrivalCount **20** (⅓ capacity, must stay clean). Re-measure with `make aws-capacity` if the stack is redeployed (Fargate may hand out other CPUs). Read latency from `vusers.session_length`. 429s under collapse are intended, and `v1.error_body.*` counts any 200 that carried an error.
 
+**Which URL to give the TAs:** the ALB URL (`PublicAlbDns` output, plain HTTP) is what the course tests use. The CloudFront URL (`WebUrl`, HTTPS) works for `/v1/chat` too. Through CloudFront a queued request waits at most 45 s (CloudFront drops an origin after 60 s without a byte, and a queued request sends nothing until it has a slot), so it still ends as our 429 + Retry-After, never CloudFront's 504. A WAF rate limit of 3,000 requests per 5 minutes per IP sits on `/v1/*` at the ALB: 10 requests/s sustained from one laptop reaches our admission control; only a flood is stopped there. All keyless callers share one `open` rate bucket (600 requests/min); past that they get 429s too. Both URLs change with every deploy: share them after deploying, and run `make aws-smoke` ~10 minutes before presenting (it also checks `/v1/chat` through CloudFront).
+
 ---
 
 ## 7. AWS: deploy, measure, tune
@@ -362,9 +374,9 @@ Deployed and measured on 2026-12-15; every step and its output is in [docs/AWS_D
 - **Optional small model on AWS:** `aws s3 cp models/Qwen3.5-0.8B-Q4_K_M.gguf s3://$MODEL_BUCKET/models/` once, then deploy with `STACK_ARGS="-c background_model=true"` (+1 vCPU task, ~$0.04/h; run `make aws-preflight` with `BACKGROUND_MODEL=true` for the quota).
 - **Choices made for the first deploy:** OpenSearch on (`-c search=false` turns it off), self sign-up with an email code (`-c self_signup=false` = only users we create), deploys without downtime (two gateways, and two llama tasks, for a few minutes: the Fargate vCPU quota must be at least 9.25), ARM64 first.
 
-**Roadmap after the first deploy** (in this order; details in [docs/DESIGN.md](docs/DESIGN.md#roadmap)):
-1. **B: tune from measurements.** Queue size from the measured seconds per request, the brownout steps switched on automatically as the queue fills, service-level alarms (time to first token p95, 429 rate, a hung llama), a WAF rate limit on keyless `/v1/chat` (or `V1_OPEN_CIDRS`), scheduled scale-down at night.
-2. **C: a stateless gateway.** Move admission control (slots, priorities, long-prompt lane) into a sidecar next to llama-server, so two gateways in two AZs are safe.
-3. **After C: autoscaling inference on queue depth.** With admission next to each llama task, a second task counts its own slots; scale out on sustained `RequestsQueued`, scale in when idle. This is the course's Break E (scale-out lag): a new task needs ~2 min to load the model, so it helps sustained load, not spikes.
+**Roadmap after the first deploy** (details in [docs/DESIGN.md](docs/DESIGN.md#roadmap)):
+1. **B (revised from the AWS numbers): built, not yet measured on AWS.** B0 prefill (bigger prompt cache, a 2,500-token chat prompt cap), B1 token-aware wait estimate + deadline admission, B2 automatic brownout, B3 alarms (time to first token split into queue and prefill, cache hit, a stalled llama) and request ids, B4 WAF on keyless `/v1/chat` + optional night scale-down, B5 `make aws-measure` / `make aws-recommend`. On the next deploy: `make aws-measure`, then `make aws-recommend`.
+2. **C: a stateless gateway.** Move admission control (slots, priorities, long-prompt lane, the cost model) into a sidecar next to llama-server, so two gateways in two AZs are safe.
+3. **After C: autoscaling inference on queue depth.** Model pull (2.2 s) and load (0.9 s) are fast; measure the rest of the cold start (Fargate start + image pull) first. It still helps sustained load, not spikes (course Break E).
 
 Details and the hosting comparison are in [docs/DESIGN.md](docs/DESIGN.md#aws-phase-3-after-local-sign-off).

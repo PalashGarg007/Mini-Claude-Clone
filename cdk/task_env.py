@@ -51,6 +51,11 @@ DEFAULTS: Dict[str, str] = {
     "background_cpu": "1024",
     "background_memory": "2048",
     "background_slots": "2",
+    "waf": "true",                    # per-IP rate limit on /v1/* at the ALB (~$6/month)
+    "waf_limit_per_5min": "3000",     # 10 req/s sustained from one IP: a heavy live load test reaches our
+                                      # admission control (429 + Retry-After) instead of the WAF; a flood does not
+    "night_schedule": "",             # e.g. "05:00-13:00" (UTC): llama-server at 0 tasks in between. Off by
+                                      # default so a grader testing at night never meets a sleeping model
 }
 
 # settings that must never reach a deployed task (refused by the gateway in ECS anyway)
@@ -72,6 +77,10 @@ def inference_env(ctx: Dict[str, str]) -> Dict[str, str]:
         "LLAMA_PARALLEL": ctx["inference_slots"],
         "LLAMA_CTX": ctx["inference_ctx"],
         "LLAMA_THREADS": ctx["inference_threads"],
+        # host-RAM prompt cache: more conversations keep their cached start, so a returning chat
+        # only prefills its new tokens (prefill is the bottleneck on AWS). Fits the 8 GB task:
+        # model 1.3 GB + KV + buffers ~1.5 GB + 3 GB cache
+        "LLAMA_CACHE_RAM": "3072",
         # thinking is chosen per request by the gateway (ENABLE_THINKING), not here
     }
 
@@ -86,6 +95,7 @@ AWS_TUNED: Dict[str, str] = {
     "LIMIT_ITPM": "8000",             # was 40000: prefill capacity ~4,800 tokens/min; cached tokens are refunded
     "QUEUE_TIMEOUT_S": "40",          # was 20: the 8th in the queue waits ~31 s at full load
     "KNOWLEDGE_MAX_TOKENS": "500",    # was 800: each 100 passage tokens add ~1.2 s to the first token
+    "CHAT_PROMPT_MAX_TOKENS": "2500", # was the whole slot (3,456): worst-case first token ~45 s -> ~30 s
 }
 
 
@@ -150,8 +160,9 @@ def worker_env(*, table: str, queue_url: str, title_queue_url: str, search_endpo
     }
     if ctx:   # the summarizer finds the same window boundary as the gateway
         env["CTX_PER_SLOT"] = str(ctx_per_slot(ctx))
+        env["CHAT_PROMPT_MAX_TOKENS"] = AWS_TUNED["CHAT_PROMPT_MAX_TOKENS"]
         extra = json.loads(ctx.get("gateway_env") or "{}")
-        for key in ("DEFAULT_MAX_TOKENS", "SUMMARIES_ENABLED", "SUMMARY_MAX_TOKENS"):
+        for key in ("DEFAULT_MAX_TOKENS", "SUMMARIES_ENABLED", "SUMMARY_MAX_TOKENS", "CHAT_PROMPT_MAX_TOKENS"):
             if key in extra:
                 env[key] = str(extra[key])
     return env

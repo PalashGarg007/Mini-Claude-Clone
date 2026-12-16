@@ -849,6 +849,9 @@ async function send({ regenerate = false, text = null, attempt = 0, clientMsgId 
           if (ev.dropped > 0) notice(ev.dropped + " earlier message" + (ev.dropped > 1 ? "s are" : " is") + " not in the model's context window.");
           else if (ev.older) notice("Earlier messages are not in the model's context window.");
           if (ev.summary) notice("The model sees an automatic summary of the earlier messages.");
+          if (ev.brownout >= 2) notice("The model is busy, so this answer is lighter: "
+            + ["", "", "without project files.", "without project files, with less history.",
+               "shorter, without project files, with less history."][Math.min(4, ev.brownout)]);
           const um = state.messages.find((m) => m.message_id === "pending-" + id);
           if (um && ev.user_message_id) um.message_id = ev.user_message_id;
           if (ev.sources && ev.sources.length) node.insertBefore(sourcesRow(ev.sources), node.querySelector(".meta-row"));

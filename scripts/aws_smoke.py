@@ -137,6 +137,9 @@ def main() -> int:
         check("/v1/chat keyless (open)", r.status_code == 200 and r.json().get("output_tokens", 0) > 0, "HTTP {}".format(r.status_code))
     else:
         check("/v1/chat keyless refused (no open)", r.status_code == 401, "HTTP {}".format(r.status_code))
+    if not args.local and "open" in v1:       # the TAs may be handed the CloudFront URL instead of the ALB's
+        r = h.post(web + "/v1/chat", json=body)
+        check("/v1/chat keyless through CloudFront", r.status_code == 200, "HTTP {}".format(r.status_code))
     r = h.post(alb + "/v1/chat", json=body, headers={"Authorization": "Bearer not-a-token"})
     check("/v1/chat bad token is 401", r.status_code == 401, "HTTP {}".format(r.status_code))
     if "oauth" in v1:

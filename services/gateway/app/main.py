@@ -28,6 +28,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
+from claude_common import reqid
 from claude_common.config import Settings
 
 from . import routes_chat, routes_export, routes_internal, routes_knowledge, routes_projects, routes_v1
@@ -127,7 +128,32 @@ class OriginVerify:
         await self.app(scope, receive, send)
 
 
+class RequestId:
+    """Pure ASGI (like OriginVerify): one id per request, in logs, events and the x-request-id header."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        incoming = dict(scope.get("headers") or []).get(b"x-request-id", b"").decode(errors="ignore")
+        rid = reqid.new(incoming)
+        token = reqid.set_current(rid)
+
+        async def send_with_id(message):
+            if message["type"] == "http.response.start":
+                message.setdefault("headers", []).append((b"x-request-id", rid.encode()))
+            await send(message)
+        try:
+            await self.app(scope, receive, send_with_id)
+        finally:
+            reqid.reset(token)
+
+
 app.add_middleware(OriginVerify)
+app.add_middleware(RequestId)
 
 
 @app.get("/health")

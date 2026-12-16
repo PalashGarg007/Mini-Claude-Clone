@@ -50,11 +50,19 @@ class Settings:
 
     # admission control
     max_queue: int = field(default_factory=lambda: _int("MAX_QUEUE", 8))
+    admission_deadline: bool = field(default_factory=lambda: _bool("ADMISSION_DEADLINE", True))
     queue_timeout_s: float = field(default_factory=lambda: _float("QUEUE_TIMEOUT_S", 20.0))
     v1_queue_timeout_s: float = field(default_factory=lambda: _float("V1_QUEUE_TIMEOUT_S", 10.0))
+    # CloudFront gives up on an origin after 60 s without a byte (its origin read timeout), and a
+    # queued /v1 request sends nothing until it has a slot: through CloudFront, wait at most this long,
+    # so the client gets our 429 + Retry-After instead of CloudFront's 504
+    cloudfront_queue_timeout_s: float = field(default_factory=lambda: _float("CLOUDFRONT_QUEUE_TIMEOUT_S", 45.0))
     long_prompt_tokens: int = field(default_factory=lambda: _int("LONG_PROMPT_TOKENS", 1500))
     long_prompt_lanes: int = field(default_factory=lambda: _int("LONG_PROMPT_LANES", 1))
     default_max_tokens: int = field(default_factory=lambda: _int("DEFAULT_MAX_TOKENS", 512))
+    # chat UI only: cap on the prompt one message carries (0 = the whole slot). AWS sets 2500:
+    # prefill there is ~80 tok/s, so a full 3,456-token window costs ~45 s before the first token
+    chat_prompt_max_tokens: int = field(default_factory=lambda: _int("CHAT_PROMPT_MAX_TOKENS", 0))
     max_tokens_cap: int = field(default_factory=lambda: _int("MAX_TOKENS_CAP", 1024))
     # projects: instructions share the 4,096-token slot with history, so they are capped
     project_instructions_max_tokens: int = field(default_factory=lambda: _int("PROJECT_INSTRUCTIONS_MAX_TOKENS", 500))
@@ -70,6 +78,8 @@ class Settings:
     stream_resume_grace_s: float = field(default_factory=lambda: _float("STREAM_RESUME_GRACE_S", 10.0))
     switches_poll_s: float = field(default_factory=lambda: _float("SWITCHES_POLL_S", 10.0))       # runtime switches
     brownout_max_tokens: int = field(default_factory=lambda: _int("BROWNOUT_MAX_TOKENS", 256))
+    brownout_auto: bool = field(default_factory=lambda: _bool("BROWNOUT_AUTO", True))       # step down as the queue fills
+    brownout_prompt_tokens: int = field(default_factory=lambda: _int("BROWNOUT_PROMPT_TOKENS", 1500))
     json_heartbeat_s: float = field(default_factory=lambda: _float("JSON_HEARTBEAT_S", 5.0))
 
     # per-principal limits (token buckets, DynamoDB)
@@ -134,6 +144,7 @@ class Settings:
     # observability
     emit_emf: bool = field(default_factory=lambda: _bool("EMIT_EMF", False))
     metric_namespace: str = field(default_factory=lambda: _env("METRIC_NAMESPACE", "INFO7375/ClaudeClone"))
+    stall_s: float = field(default_factory=lambda: _float("STALL_S", 120))     # busy slots, no tokens: stalled
     metrics_poll_s: float = field(default_factory=lambda: _float("METRICS_POLL_S", 2.0))
     expose_debug: bool = field(default_factory=lambda: _bool("EXPOSE_DEBUG", True))
     # /debug/slots|metrics|config without a credential (the course notebook curls them);

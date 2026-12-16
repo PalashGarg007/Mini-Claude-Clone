@@ -37,6 +37,26 @@ async def check_quota(st, sub: str) -> None:
             "detail": "you have used this {:g}-hour window's limit".format(s.quota_window_h)})
 
 
+BROWNOUT_STEPS = ("normal", "background paused", "no file passages", "shorter history", "shorter answers")
+
+
+def brownout_level(st) -> int:
+    """Degrade before refusing (chat UI only; /v1/chat is never touched):
+      0 a slot is free                  normal
+      1 every slot busy                 background work waits (admission: users first)
+      2 queue >= 25 % full              no project-file passages (less prefill)
+      3 queue >= 50 % full              prompt capped at BROWNOUT_PROMPT_TOKENS (less prefill)
+      4 queue >= 75 % full, or switch   answers capped at BROWNOUT_MAX_TOKENS (shorter slot hold)
+    then the queue is full and admission returns 429."""
+    if st.switches.get("brownout"):
+        return 4
+    a = st.admission
+    if not st.s.brownout_auto or a.free_slots > 0:
+        return 0
+    frac = a.queued_user / max(1, a.max_queue)
+    return 4 if frac >= 0.75 else 3 if frac >= 0.5 else 2 if frac >= 0.25 else 1
+
+
 def quota_view(st, q: dict) -> dict:
     s = st.s
     reset = (datetime.fromtimestamp(float(q["window_start"]) + s.quota_window_h * 3600, timezone.utc).isoformat()
@@ -97,6 +117,12 @@ def record(st, route: str, stats: Stats, outcome: str) -> None:
         M.TTFT.labels(route).observe(stats.ttft_ms / 1000)
     if stats.total_ms is not None:
         M.TOTAL.labels(route).observe(stats.total_ms / 1000)
+    prefill_ms = None
+    if stats.ttft_ms is not None:
+        prefill_ms = max(0.0, stats.ttft_ms - (stats.queue_ms or 0))
+        M.PREFILL.labels(route).observe(prefill_ms / 1000)
+    uncached = max(0, stats.prompt_tokens - stats.cached_tokens)
+    prefill_tps = round(uncached / (prefill_ms / 1000), 1) if prefill_ms and uncached >= 64 else None
     M.OUTPUT_TOKENS.labels(route).inc(stats.output_tokens)
     M.PROMPT_TOKENS.labels(route).inc(stats.prompt_tokens)
     M.CACHED_TOKENS.labels(route).inc(stats.cached_tokens)
@@ -104,5 +130,6 @@ def record(st, route: str, stats: Stats, outcome: str) -> None:
         M.TOKENS_PER_SECOND.labels(route).observe(stats.tokens_per_second)
     st.emf.emit(TTFTms=stats.ttft_ms, TotalMs=stats.total_ms, QueueWaitMs=stats.queue_ms,
                 OutputTokens=stats.output_tokens, OutputTokensPerSecond=stats.tokens_per_second or None,
-                CachedPromptTokens=stats.cached_tokens,
+                CachedPromptTokens=stats.cached_tokens, PromptTokens=stats.prompt_tokens or None,
+                PrefillMs=round(prefill_ms, 1) if prefill_ms is not None else None, PrefillTokensPerSecond=prefill_tps,
                 UpstreamErrors=1 if outcome == "error" else None, SafetyBlocks=1 if outcome == "blocked" else None)
