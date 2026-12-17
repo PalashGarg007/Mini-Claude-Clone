@@ -46,7 +46,7 @@ async def test_gateway_starts_with_the_stack_environment(monkeypatch, over):
     s = Settings()
     async with httpx.AsyncClient() as http:
         st = build_state(s, http)
-    assert s.auth_mode == "cognito" and st.v1_methods == {"oauth", "open"}
+    assert s.auth_mode == "cognito" and st.v1_methods == {"oauth"}
     assert "loadtestclient456" in st.oauth_client_ids and st.auth.client_id == "webclient123"
     assert st.admission.slots == int(c["inference_slots"]) and s.ctx_per_slot * s.slots == int(c["inference_ctx"])
     assert s.trust_forwarded_for and s.emit_emf and s.search_sigv4

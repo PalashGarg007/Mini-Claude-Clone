@@ -138,7 +138,7 @@ class ClaudeCloneStack(Stack):
             "LoadTestClient", generate_secret=True,
             o_auth=cognito.OAuthSettings(flows=cognito.OAuthFlows(client_credentials=True),
                                          scopes=[cognito.OAuthScope.resource_server(resource_server, chat_scope)]),
-            access_token_validity=Duration.hours(1))
+            access_token_validity=Duration.hours(max(1, min(24, n("loadtest_token_hours")))))
         domain_prefix = ctx["cognito_domain"] or "mini-claude-" + self.node.addr[:10]
         domain = pool.add_domain("Domain", cognito_domain=cognito.CognitoDomainOptions(domain_prefix=domain_prefix))
 
@@ -309,10 +309,11 @@ class ClaudeCloneStack(Stack):
                             action=elbv2.ListenerAction.fixed_response(404, content_type="application/json",
                                                                        message_body='{"detail":"Not Found"}'))
 
-        # ------------------------------------------------------------ B4: WAF on keyless /v1/chat
+        # ------------------------------------------------------------ B4: WAF on /v1/chat
         if ctx["waf"] == "true":
-            # V1_AUTH=open lets anyone with the URL fill the queue; a per-IP rate limit on /v1/* at
-            # the ALB stops one client from doing it. UI traffic comes through CloudFront (/api, /auth)
+            # /v1/* is the only path the ALB serves to the internet directly; with V1_AUTH=open anyone could
+            # fill the queue, and even with OAuth a leaked token could. A per-IP rate limit at the ALB stops
+            # one client from doing it. UI traffic comes through CloudFront (/api, /auth)
             # and is not matched. Blocked requests get a 429, like admission control.
             def vis(name):
                 return waf.CfnWebACL.VisibilityConfigProperty(cloud_watch_metrics_enabled=True, metric_name=name,

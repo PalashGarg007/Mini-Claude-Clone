@@ -37,7 +37,8 @@ DEFAULTS: Dict[str, str] = {
     "worker_memory": "512",
     "search": "true",                 # OpenSearch domain for chat search
     "self_signup": "true",            # Cognito self sign-up with an email code
-    "v1_auth": "oauth,open",          # graded stack (decided 2026-12-13)
+    "v1_auth": "oauth",               # graded stack: OAuth only, "really authenticate" (2026-12-17; was oauth,open)
+    "loadtest_token_hours": "24",     # Cognito M2M access-token lifetime (max 24): TA tokens last through class
     "v1_open_cidrs": "",              # optional allowlist for keyless /v1/chat
     "v1_queue_timeout_s": "60",       # Fargate is slow: let /v1 wait for a slot this long
     "gateway_min_healthy_percent": "100",   # 100/200 = no downtime; 2 gateways for ~1 min per deploy

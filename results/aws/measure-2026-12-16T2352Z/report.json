@@ -1,0 +1,58 @@
+{
+  "when": "2026-12-16T2352Z",
+  "cpu_part": "0xd4f",
+  "sve": true,
+  "nproc": 4,
+  "capacity": {
+    "url": "<alb>",
+    "slots": 4,
+    "max_tokens": 200,
+    "single_tps": 29.18,
+    "aggregate_tps": 60.1,
+    "seconds_per_request_full": 13.27,
+    "max_rate": 0.3014,
+    "ttft_ms_single": 61.5,
+    "ttft_ms_full": 192.3
+  },
+  "prefill": {
+    "prompt_tokens": 4522,
+    "prompt_seconds": 47.93,
+    "tok_s": 94.4
+  },
+  "prefill_tps": 94.4,
+  "ta": {
+    "collapse": [
+      60,
+      55
+    ],
+    "containment": [
+      240,
+      24
+    ]
+  },
+  "smoke": {
+    "passed": 18,
+    "failed": 0,
+    "skipped": 0
+  },
+  "loadtest": {
+    "containment": {
+      "requests": 24,
+      "200": 24,
+      "429": 0,
+      "5xx": 0,
+      "errors": 0,
+      "p50_ms": "7261",
+      "p99_ms": "7557"
+    },
+    "collapse": {
+      "requests": 55,
+      "200": 26,
+      "429": 29,
+      "5xx": 0,
+      "errors": 0,
+      "p50_ms": "211",
+      "p99_ms": "43928"
+    }
+  }
+}

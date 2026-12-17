@@ -1,7 +1,7 @@
 {
-  "v1_abort_slot_free_s": 0.6,
+  "v1_abort_slot_free_s": 0.7,
   "ui_still_generating_after_3s": true,
-  "ui_abort_slot_free_s": 10.2,
+  "ui_abort_slot_free_s": 12.3,
   "ui_resume": {
     "http": 200,
     "done": "complete",

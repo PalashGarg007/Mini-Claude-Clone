@@ -31,6 +31,8 @@ import httpx
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aws_recommend import cpu_name  # noqa: E402
 from aws_smoke import STACK, Aws  # noqa: E402
+from aws_auth_env import auth_env  # noqa: E402
+from llm_auth import fetch_token  # noqa: E402
 
 PY = sys.executable
 WORDS = ("latency throughput queue slot token cache prefill decode replica shard index lease bucket backoff "
@@ -95,9 +97,10 @@ def cpu_sample(aws: Aws) -> dict:
             "sve": " sve " in text + " ", "nproc": int(nproc.group(1)) if nproc else None}
 
 
-def capacity(alb: str, run_dir: str, slots: int) -> dict:
+def capacity(alb: str, run_dir: str, slots: int, creds: dict) -> dict:
     out = os.path.join(run_dir, "capacity.json")
-    env = {k: v for k, v in os.environ.items() if k not in ("LLM_API_KEY", "LLM_TOKEN", "LLM_CLIENT_ID", "LLM_CLIENT_SECRET")}
+    env = {k: v for k, v in os.environ.items() if k not in ("LLM_API_KEY", "LLM_TOKEN")}
+    env.update(creds)                                    # the Cognito load-test client, like the TAs' token
     subprocess.run([PY, "scripts/measure_throughput.py", "--url", alb, "--slots", str(slots), "--json", out],
                    check=True, env=env, stdout=subprocess.DEVNULL)
     data = json.load(open(out))
@@ -106,8 +109,9 @@ def capacity(alb: str, run_dir: str, slots: int) -> dict:
     return data
 
 
-def prefill(alb: str) -> dict:
-    h = httpx.Client(timeout=300)
+def prefill(alb: str, creds: dict) -> dict:
+    os.environ.update(creds)
+    h = httpx.Client(timeout=300, headers={"Authorization": "Bearer " + fetch_token(alb)})
     names = ("llamacpp:prompt_tokens_total", "llamacpp:prompt_seconds_total")
     before = parse_prom(h.get(alb + "/debug/metrics").text, names)
     rng = random.Random(time.time())
@@ -133,6 +137,7 @@ def main() -> int:
     aws = Aws(STACK)
     alb = "http://" + aws.out["PublicAlbDns"]
     report = {"when": when}
+    creds = auth_env(aws)                                # V1_AUTH=oauth: no keyless /v1/chat
 
     def step(name, fn):
         t0 = time.time()
@@ -143,8 +148,8 @@ def main() -> int:
 
     if not args.skip_cpu:
         report.update(step("cpu sample", lambda: cpu_sample(aws)))
-    report["capacity"] = step("capacity", lambda: capacity(alb, run_dir, args.slots))
-    pf = step("prefill", lambda: prefill(alb))
+    report["capacity"] = step("capacity", lambda: capacity(alb, run_dir, args.slots, creds))
+    pf = step("prefill", lambda: prefill(alb, creds))
     report["prefill"], report["prefill_tps"] = pf, pf["tok_s"]
     report["ta"] = ta_numbers(report["capacity"]["max_rate"])
     if not args.quick:

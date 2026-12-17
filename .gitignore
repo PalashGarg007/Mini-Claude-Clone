@@ -45,3 +45,6 @@ results/aws-outputs.json
 results/aws-preflight.json
 cdk/cdk.out.models/
 results/aws-models-outputs.json
+results/aws-handoff.md
+results/aws-handoff-capacity.json
+results/submission.zip

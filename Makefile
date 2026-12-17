@@ -158,33 +158,44 @@ aws-smoke:  ## smoke test the deployed stack (creates and deletes a throwaway Co
 # and refuses the local API key, exactly like the TAs' Artillery files. Results: results/aws/.
 AWS_GW      = http://$(call STACK_OUT,PublicAlbDns)
 AWS_RESULTS := $(RESULTS)/aws
+# the graded stack has no keyless /v1/chat: run AWS load tools with the Cognito load-test client (never echoed)
+AWS_AUTH    = $(PY) scripts/aws_auth_env.py --
+AWS_AUTH_UP = ../$(PY) ../scripts/aws_auth_env.py --
 COLLAPSE    ?= 60:30
 CONTAINMENT ?= 240:12
 
 aws-capacity:  ## measure_throughput.py on AWS -> the TA Artillery numbers (results/aws/capacity.*)
 	@mkdir -p $(AWS_RESULTS)
-	$(PY) scripts/measure_throughput.py --url $(AWS_GW) --slots $(or $(SLOTS),4) --recommend \
+	$(AWS_AUTH) $(PY) scripts/measure_throughput.py --url $(AWS_GW) --slots $(or $(SLOTS),4) --recommend \
 	  --json $(AWS_RESULTS)/capacity.json | tee $(AWS_RESULTS)/capacity.txt
 
 aws-loadtest:  ## course containment + collapse on AWS: CONTAINMENT=duration:arrivals COLLAPSE=duration:arrivals
 	@mkdir -p $(AWS_RESULTS)
-	cd load-test && artillery run --target $(AWS_GW) --output ../$(AWS_RESULTS)/containment$(TAG).json \
+	cd load-test && $(AWS_AUTH_UP) artillery run --target $(AWS_GW) --output ../$(AWS_RESULTS)/containment$(TAG).json \
 	  --overrides '{"config":{"phases":[{"name":"containment","duration":$(word 1,$(subst :, ,$(CONTAINMENT))),"arrivalCount":$(word 2,$(subst :, ,$(CONTAINMENT)))}]}}' \
 	  load-test-containment.yml | tee ../$(AWS_RESULTS)/containment$(TAG).txt
 	@sleep 30
-	cd load-test && artillery run --target $(AWS_GW) --output ../$(AWS_RESULTS)/collapse$(TAG).json \
+	cd load-test && $(AWS_AUTH_UP) artillery run --target $(AWS_GW) --output ../$(AWS_RESULTS)/collapse$(TAG).json \
 	  --overrides '{"config":{"phases":[{"name":"collapse","duration":$(word 1,$(subst :, ,$(COLLAPSE))),"arrivalCount":$(word 2,$(subst :, ,$(COLLAPSE)))}]}}' \
 	  load-test.yml | tee ../$(AWS_RESULTS)/collapse$(TAG).txt
 	$(PY) scripts/summarize_artillery.py $(AWS_RESULTS)/containment$(TAG).json $(AWS_RESULTS)/collapse$(TAG).json | tee $(AWS_RESULTS)/loadtest$(TAG).md
 
 aws-ttft-ramp:  ## streaming TTFT at 1/2/4/8/16 users on AWS (results/aws/ttft-*)
-	TARGET=$(AWS_GW) RESULTS_DIR=$(AWS_RESULTS) scripts/ttft_ramp.sh
+	TARGET=$(AWS_GW) RESULTS_DIR=$(AWS_RESULTS) $(AWS_AUTH) scripts/ttft_ramp.sh
 
 aws-measure:  ## the whole measurement round on a quiet deployed stack (ARGS=--quick skips smoke + load tests)
 	$(PY) scripts/aws_measure.py $(ARGS)
 
 aws-recommend:  ## suggested limits + TA numbers from the latest aws-measure (ARGS=--apply edits AWS_TUNED)
 	$(PY) scripts/aws_recommend.py $(ARGS)
+
+submission-zip:  ## the repo for Canvas: tracked + new files, nothing git ignores (.env, keys, models, AWS outputs) -> results/submission.zip
+	@rm -f $(RESULTS)/submission.zip
+	git ls-files -co --exclude-standard -z | xargs -0 zip -q $(RESULTS)/submission.zip
+	@unzip -l $(RESULTS)/submission.zip | tail -1; ! unzip -l $(RESULTS)/submission.zip | grep -E '(^|/)\.env$$|\.pem$$|\.gguf$$|aws-outputs|aws-handoff' || (echo "secret-looking file in the zip"; exit 1)
+
+ta-handoff:  ## the graded load-test hand-off from the live deploy: make ta-handoff TEAM="Name One, Name Two" -> results/aws-handoff.md (git-ignored)
+	$(PY) scripts/ta_handoff.py --slots $(or $(SLOTS),4) --team "$(TEAM)"
 
 aws-logs:  ## the last 10 minutes of the gateway / llama / worker logs from CloudWatch (SERVICE=gateway|llama|worker)
 	@grp=$$(aws logs describe-log-groups --query "logGroups[?contains(logGroupName,'Week12ClaudeCloneStack')].logGroupName" --output text | tr '\t' '\n' | grep -i "$(or $(SERVICE),gateway)" | head -1); \
@@ -258,6 +269,6 @@ break-J:  ## memory pressure: Q8_0-sized settings under a tight memory limit
 break-K:  ## cold-cache stampede after a llama restart
 	$(PY) scripts/break_local.py stampede
 
-.PHONY: help env venv download-model up up-all up-open up-aws-sim wait down logs ps reindex switch aws-switch download-small-model up-small cdk-synth preflight smoke-local aws-preflight aws-bucket seed seed-small aws-deploy aws-smoke aws-capacity aws-loadtest aws-ttft-ramp aws-measure aws-recommend aws-logs aws-sleep aws-wake aws-redrive aws-destroy apikey token oauth-token \
+.PHONY: help env venv download-model up up-all up-open up-aws-sim wait down logs ps reindex switch aws-switch download-small-model up-small cdk-synth preflight smoke-local aws-preflight aws-bucket seed seed-small aws-deploy aws-smoke aws-capacity aws-loadtest aws-ttft-ramp aws-measure aws-recommend ta-handoff submission-zip aws-logs aws-sleep aws-wake aws-redrive aws-destroy apikey token oauth-token \
         test capacity loadtest bench \
         break-A break-B break-C break-D break-H break-I break-J break-K

@@ -160,7 +160,7 @@
 - every image builds for ARM64 (the course stack hard-codes x86); the DynamoDB table must equal `store.create_table` (GSI1 and GSI2); SQS visibility must outlast a 60 s title job;
 - inside ECS, a missing `INTERNAL_TOKEN` used to fall back silently to the dev default; the gateway now refuses to start.
 
-The stack (`cdk/stack.py`) has CloudFront + S3 for the UI, Cognito (web and load-test clients), a public ALB, the gateway, worker and llama-server on Fargate ARM64 (llama reached by internal DNS, no second ALB), DynamoDB, two SQS queues with DLQs, OpenSearch, Secrets Manager, a dashboard and alarms. One file (`cdk/task_env.py`) builds every container's settings; a test starts the real gateway with exactly those settings inside a simulated ECS task. `make smoke-local` runs the same 13 end-to-end checks as `make aws-smoke` will after the deploy, and passes against docker compose in both `key,oauth` and the graded `oauth,open` mode.
+The stack (`cdk/stack.py`) has CloudFront + S3 for the UI, Cognito (web and load-test clients), a public ALB, the gateway, worker and llama-server on Fargate ARM64 (llama reached by internal DNS, no second ALB), DynamoDB, two SQS queues with DLQs, OpenSearch, Secrets Manager, a dashboard and alarms. One file (`cdk/task_env.py`) builds every container's settings; a test starts the real gateway with exactly those settings inside a simulated ECS task. `make smoke-local` runs the same 13 end-to-end checks as `make aws-smoke` will after the deploy, and passes against docker compose in both `key,oauth` and `oauth,open` mode.
 
 **Step 13: design review for robustness.** With every finding in front of us, we asked what still breaks in ways a user would notice, and changed the design where it did:
 - **Deploys no longer cut answers.** On SIGTERM the gateway stops taking new work (503 + Retry-After 2, so the UI and the worker retry on the new task) while open streams finish; the ALB keeps draining connections for 180 s. llama-server is replaced without downtime (the new task loads the model first), and its entrypoint waits for busy slots before stopping. We stopped llama locally 0.6 s into an answer: the answer still completed.
@@ -328,7 +328,7 @@ open http://localhost:8080   # sign in with any name
 **Test it:**
 
 ```bash
-make venv && make test                      # 206 tests, no Docker needed
+make venv && make test                      # 210 tests, no Docker needed
 make capacity                               # tok/s, max rate, Artillery settings for the TAs
 make loadtest                               # course containment + collapse, TTFT ramp
 make break-A                                # also break-B, -C, -D, -H, -I, -J, -K
@@ -358,15 +358,15 @@ curl -s localhost:8000/v1/chat -H "Authorization: Bearer $(make -s oauth-token)"
 
 **Stop:** `make down`. Data lives in memory, so it is cleared.
 
-**For the TAs:** the graded AWS stack runs with **`V1_AUTH=oauth,open`** (decided 2026-12-13): the professor's files work as they are, and OAuth is there for anyone who wants a token. The local default stays `key,oauth`; `make up-open` adds `open`.
+**For the TAs:** the graded AWS stack runs with **`V1_AUTH=oauth`** (OAuth only). The course's grading rules ask teams with a security layer to make sure the TAs can authenticate, not to turn authentication off, so keyless `/v1/chat` (the earlier `oauth,open`, 2026-12-13) is off on AWS and a request without a token gets 401. The TAs get one header, `Authorization: Bearer <token>`: a Cognito client-credentials token valid 24 h (`-c loadtest_token_hours=24`), plus the client id/secret to mint another. `make ta-handoff` mints it and checks both the 401 and the authenticated class request. The local default stays `key,oauth`; `make up-open` adds `open`.
 
 | Mode (`V1_AUTH`) | What the TA does |
 |---|---|
-| `open` | nothing: the course's own `load-test.yml`, `load-test-containment.yml` and curls work unchanged |
-| `oauth` | `LLM_CLIENT_ID=<id> LLM_CLIENT_SECRET=<secret> artillery run load-test/load-test.yml` (our copies fetch the token) |
+| `open` (local `make up-open`) | nothing: the course's own `load-test.yml`, `load-test-containment.yml` and curls work unchanged |
+| `oauth` (graded) | add `Authorization: Bearer <token>` to the course files (`config.defaults.headers`), or `LLM_TOKEN=<token>` / `LLM_CLIENT_ID=<id> LLM_CLIENT_SECRET=<secret>` with our copies (they fetch the token) |
 | `key` | `LLM_API_KEY=<key> artillery run load-test/load-test.yml` (local only; not enabled on the graded stack) |
 
-**Measured on the deployed stack (2026-12-15):** `load-test.yml` duration **60**, arrivalCount **47** (3× capacity, must collapse); `load-test-containment.yml` duration **240**, arrivalCount **20** (⅓ capacity, must stay clean). Re-measure with `make aws-capacity` if the stack is redeployed (Fargate may hand out other CPUs). Read latency from `vusers.session_length`. 429s under collapse are intended, and `v1.error_body.*` counts any 200 that carried an error.
+**Measured on the graded deploy (2026-12-17, Graviton4, OAuth only):** `load-test.yml` duration **60**, arrivalCount **54** (3× the 0.295 req/s capacity, must collapse: the failures are fast 429s); `load-test-containment.yml` duration **240**, arrivalCount **23** (⅓ capacity, all 2xx; our run: 23/23). Round 1 on Graviton3 measured 0.26 req/s (47 / 20): Fargate may hand out another CPU, so re-measure with `make ta-handoff` after any redeploy. Read latency from `vusers.session_length`. 429s under collapse are intended, and `v1.error_body.*` counts any 200 that carried an error.
 
 **Which URL to give the TAs:** the ALB URL (`PublicAlbDns` output, plain HTTP) is what the course tests use. The CloudFront URL (`WebUrl`, HTTPS) works for `/v1/chat` too. Through CloudFront a queued request waits at most 45 s (CloudFront drops an origin after 60 s without a byte, and a queued request sends nothing until it has a slot), so it still ends as our 429 + Retry-After, never CloudFront's 504. A WAF rate limit of 3,000 requests per 5 minutes per IP sits on `/v1/*` at the ALB: 10 requests/s sustained from one laptop reaches our admission control; only a flood is stopped there. All keyless callers share one `open` rate bucket (600 requests/min); past that they get 429s too. Both URLs change with every deploy: share them after deploying, and run `make aws-smoke` ~10 minutes before presenting (it also checks `/v1/chat` through CloudFront).
 
@@ -394,7 +394,7 @@ Deployed and measured on 2026-12-15; every step and its output is in [docs/AWS_D
 - **Choices made for the first deploy:** OpenSearch on (`-c search=false` turns it off), self sign-up with an email code (`-c self_signup=false` = only users we create), deploys without downtime (two gateways, and two llama tasks, for a few minutes: the Fargate vCPU quota must be at least 9.25), ARM64 first.
 
 **Roadmap after the first deploy** (details in [docs/DESIGN.md](docs/DESIGN.md#roadmap)):
-1. **B (revised from the AWS numbers): built, not yet measured on AWS.** B0 prefill (bigger prompt cache, a 2,500-token chat prompt cap), B1 token-aware wait estimate + deadline admission, B2 automatic brownout, B3 alarms (time to first token split into queue and prefill, cache hit, a stalled llama) and request ids, B4 WAF on keyless `/v1/chat` + optional night scale-down, B5 `make aws-measure` / `make aws-recommend`. On the next deploy: `make aws-measure`, then `make aws-recommend`.
+1. **B (revised from the AWS numbers): built, measured on AWS on 2026-12-16** (round 2 in `docs/AWS_DEPLOY_LOG.md`: smoke 18/18, both course tests 0 × 5xx, Graviton4 0.301 req/s). B0 prefill (bigger prompt cache, a 2,500-token chat prompt cap), B1 token-aware wait estimate + deadline admission, B2 automatic brownout, B3 alarms (time to first token split into queue and prefill, cache hit, a stalled llama) and request ids, B4 WAF on keyless `/v1/chat` + optional night scale-down, B5 `make aws-measure` / `make aws-recommend`. For the graded run: final deploy, `make aws-measure`, then `make ta-handoff TEAM="..."`, which mints the TAs' 24 h token, checks that `/v1/chat` refuses a request without it (401) and answers the class request with it (200 tokens, `stream: false`), runs `measure_throughput.py` against the ALB with the token (the `Target:` line must not be localhost) and writes all six items the TAs ask for to `results/aws-handoff.md` (git-ignored, mode 600: it holds the endpoint and the credentials). The AWS load tools (`aws-capacity`, `aws-loadtest`, `aws-ttft-ramp`, `aws-measure`) send the load-test client's token through `scripts/aws_auth_env.py`, which never prints the secret.
 2. **C: a stateless gateway.** Move admission control (slots, priorities, long-prompt lane, the cost model) into a sidecar next to llama-server, so two gateways in two AZs are safe.
 3. **After C: autoscaling inference on queue depth.** Model pull (2.2 s) and load (0.9 s) are fast; measure the rest of the cold start (Fargate start + image pull) first. It still helps sustained load, not spikes (course Break E).
 

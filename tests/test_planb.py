@@ -252,3 +252,47 @@ def test_v1_through_cloudfront_gets_our_429_before_cloudfronts_504(gateway_facto
         r3 = c.post("/v1/chat", json=body, headers={"x-api-key": API_KEY, "x-origin-verify": "wrong"})
         assert r3.status_code == 429                                               # a wrong secret is just "direct"
         hog.join(30)
+
+
+# ---------------------------------------------------------------------- TA hand-off (scripts/ta_handoff.py)
+def test_ta_handoff_refuses_a_localhost_measurement():
+    from ta_handoff import check_target, parse_target
+    text = "Target: http://localhost:8000  slots: 4  max_tokens: 200\n\nWarming up..."
+    assert parse_target(text) == "http://localhost:8000"
+    with pytest.raises(SystemExit):
+        check_target(text, "my-alb.us-east-1.elb.amazonaws.com")
+    check_target("Target: http://my-alb.us-east-1.elb.amazonaws.com  slots: 4", "my-alb.us-east-1.elb.amazonaws.com")
+
+
+def test_ta_handoff_specs_collapse_above_and_containment_below_capacity():
+    from ta_handoff import specs
+    for rate in (0.26, 0.301, 0.155):
+        s = specs(rate)
+        assert s["collapse"]["rate"] > 2.5 * rate                 # clearly collapses
+        assert s["containment"]["rate"] < rate / 2.5               # well below
+    s = specs(0.301)
+    assert (s["collapse"]["duration"], s["collapse"]["arrivalCount"]) == (60, 55)
+    assert (s["containment"]["duration"], s["containment"]["arrivalCount"]) == (240, 24)
+
+
+def test_ta_handoff_markdown_has_all_six_items():
+    from ta_handoff import markdown
+    md = markdown("my-alb.elb.amazonaws.com", 4, "CPU, no GPU", "Target: http://my-alb.elb.amazonaws.com\n...",
+                  0.26, auth=None, team="A, B", check={"status": 200, "seconds": 8.1, "output_tokens": 200})
+    for needle in ("1. **Public URL:** `http://my-alb.elb.amazonaws.com`", "2. **Slots:** 4", "Target: http://my-alb",
+                   "`arrivalCount: 47`", "`arrivalCount: 20`", "5. **Credentials:** Not needed", "6. **Team:** A, B",
+                   "HTTP 200"):
+        assert needle in md
+
+
+def test_ta_handoff_oauth_credentials_in_the_file_masked_on_screen():
+    from ta_handoff import markdown, mask
+    auth = {"token": "eyJTOKENVALUE123", "expires": "2026-12-18 20:00 UTC", "hours": 24, "scope": "mini-claude/chat",
+            "token_url": "https://x.auth.us-east-1.amazoncognito.com/oauth2/token", "client_id": "cid123",
+            "client_secret": "SECRETVALUE456"}
+    md = markdown("alb", 4, "CPU", "Target: http://alb", 0.3, auth=auth, team="A",
+                  check={"status": 200, "seconds": 7.0, "output_tokens": 200, "keyless": 401})
+    assert "`Authorization`, value `Bearer eyJTOKENVALUE123`" in md and "SECRETVALUE456" in md
+    assert "2026-12-18 20:00 UTC" in md and "without a token got HTTP 401" in md and "with the token above" in md
+    shown = mask(md, auth)
+    assert "eyJTOKENVALUE123" not in shown and "SECRETVALUE456" not in shown and "cid123" in shown

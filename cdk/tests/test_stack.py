@@ -206,13 +206,14 @@ def test_cognito_clients(t):
         "GenerateSecret": False, "ExplicitAuthFlows": Match.array_with(["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"])})
     t.has_resource_properties("AWS::Cognito::UserPoolClient", {
         "GenerateSecret": True, "AllowedOAuthFlows": ["client_credentials"],
-        "AllowedOAuthScopes": [{"Fn::Join": ["", [Match.any_value(), "/chat"]]}]})
+        "AllowedOAuthScopes": [{"Fn::Join": ["", [Match.any_value(), "/chat"]]}],
+        "AccessTokenValidity": 1440, "TokenValidityUnits": Match.object_like({"AccessToken": "minutes"})})  # TA token lasts the class
     t.has_resource_properties("AWS::Cognito::UserPoolResourceServer", {"Identifier": "mini-claude"})
     t.has_resource_properties("AWS::Cognito::UserPool", {"AdminCreateUserConfig": {"AllowAdminCreateUserOnly": False}})
     closed = synth(self_signup="false")
     closed.has_resource_properties("AWS::Cognito::UserPool", {"AdminCreateUserConfig": {"AllowAdminCreateUserOnly": True}})
     gw = env_of(containers(t)["gateway"])
-    assert gw["V1_AUTH"] == "oauth,open" and gw["OAUTH_CLIENT_IDS"] and gw["TRUST_X_FORWARDED_FOR"] == "true"
+    assert gw["V1_AUTH"] == "oauth" and gw["OAUTH_CLIENT_IDS"] and gw["TRUST_X_FORWARDED_FOR"] == "true"
 
 
 def test_search_is_optional(t):

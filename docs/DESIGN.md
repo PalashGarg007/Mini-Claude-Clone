@@ -303,7 +303,7 @@ One DynamoDB item, read by the gateway every `SWITCHES_POLL_S` (10 s); if Dynamo
 
 ## Testing
 
-`make test` runs 206 tests in about 120 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
+`make test` runs 210 tests in about 120 s, with no Docker needed. The fake llama-server and the gateway run as real uvicorn servers in threads, so streaming, disconnects and heartbeats behave as in production.
 
 | Suite | Covers |
 |---|---|
@@ -432,13 +432,13 @@ Measured with the preset (`results/sim-*`):
 **Endpoints:** the ALB URL (HTTP) is the primary target; the CloudFront URL also serves `/v1/*` (no caching, `Authorization` forwarded). Through CloudFront the gateway caps the queue wait at `CLOUDFRONT_QUEUE_TIMEOUT_S` (45 s) for requests that carry the origin-verify secret, because CloudFront's origin read timeout is 60 s and a queued request sends no bytes before it has a slot; so overload is still our 429, not CloudFront's 504. A WAF rule limits `/v1/*` to 3,000 requests per 5 minutes per IP at the ALB (10 req/s sustained; `-c waf_limit_per_5min=...` or `-c waf=false` for a presentation with heavier tests). Note: through CloudFront the WAF sees CloudFront's edge addresses, so per-client limiting is coarser on that path; a CloudFront-scope web ACL would fix that (not built).
 
 1. Before the presentation, run `make capacity GATEWAY=http://<ALB DNS>` against the deployed stack. It prints the `duration` / `arrivalCount` for both course files (collapse ≈ 3× capacity, containment ≈ ⅓). Locally it printed collapse 101 over 60 s and containment 44 over 240 s. **AWS numbers will be lower, so use the AWS run.**
-2. How the TAs get in (`V1_AUTH` on the gateway). **The graded AWS stack uses `oauth,open`** (decided 2026-12-13); `key` is local only:
-   - `open`: the course's own files and curls work unchanged, with no header.
-   - `oauth`: our copies in `load-test/` fetch a client-credentials token once (`processor.js` `addAuth`):
+2. How the TAs get in (`V1_AUTH` on the gateway). **The graded AWS stack uses `oauth` only** (2026-12-17; it was `oauth,open` from 2026-12-13 until the grading rules said not to turn authentication off); `key` is local only:
+   - `oauth` (graded): the TAs add `Authorization: Bearer <token>` to their files; the token is a 24 h Cognito client-credentials token from `make ta-handoff`. Our copies in `load-test/` fetch a client-credentials token once (`processor.js` `addAuth`):
      ```bash
      LLM_CLIENT_ID=<id> LLM_CLIENT_SECRET=<secret> OAUTH_TOKEN_URL=<token url> \
        artillery run --target http://<ALB DNS> load-test/load-test-containment.yml
      ```
+   - `open` (local `make up-open` only): the course's own files and curls work unchanged, with no header.
    - `key`: `LLM_API_KEY=<key> artillery run ...` with the same files.
 3. Read `vusers.session_length` for latency (see the measurement note above). 429s under collapse are the intended behavior. `v1.error_body.*` counts answers that were 200 but carried an error (only possible after the 5 s commit).
 
@@ -556,7 +556,7 @@ load-test/                      course containment + collapse (with x-api-key), 
 scripts/                        measure_throughput, break_scenarios (course), break_local (H-K), llm_auth (key/OAuth),
                                  run_evidence.sh, summarize_artillery, seed (S3 upload), aws_preflight, aws_smoke,
                                  aws_abort_test, aws_measure + aws_recommend (plan B5)
-tests/                          fake_llama + 179 tests
+tests/                          fake_llama + 183 tests
 cdk/                            stack.py (AWS), task_env.py (every container's settings + AWS_TUNED), app.py,
                                  models_stack.py + models_app.py (the model bucket), tests/ (27)
 .github/workflows/ci.yml        CI: tests on Linux + Windows, cdk synth, compose/script/line-ending checks, make.ps1 parse

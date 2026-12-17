@@ -159,6 +159,9 @@ def main() -> int:
                 ok = r.status_code == 200
             check("/v1/chat with a client-credentials token", ok, "token HTTP {}, chat HTTP {}".format(
                 tr.status_code, r.status_code if tr.status_code == 200 else "-"))
+            if ok and not args.local:          # CloudFront must forward Authorization on /v1/* too
+                r = h.post(web + "/v1/chat", json=body, headers={"Authorization": "Bearer " + tr.json()["access_token"]})
+                check("/v1/chat with the token through CloudFront", r.status_code == 200, "HTTP {}".format(r.status_code))
         else:
             check("/v1/chat with a client-credentials token", None, "no OAUTH_CLIENTS in the environment")
 
